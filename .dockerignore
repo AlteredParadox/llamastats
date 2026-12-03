@@ -1,0 +1,7 @@
+.git
+.github
+.scannerwork
+/llamastats
+/llamastats-*
+/llamastats.exe
+coverage.out

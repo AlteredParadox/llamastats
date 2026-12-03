@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<!--
+llamastats — a Prometheus node-exporter dashboard.
+Copyright (C) 2026 AlteredParadox
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+The layout, look and stylesheet of this page are adapted from ltstats
+(https://github.com/lukastautz/ltstats), Copyright 2025 Lukas Tautz,
+licensed under the GNU General Public License version 3. That work is
+combined here under section 13 of the GNU GPL v3; its license text is
+reproduced in THIRD_PARTY_LICENSES.md (served at /third-party-licenses).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitor Detail</title>
+<style>
+:root {
+    --bg: #ebebeb;
+    --card-bg: #fff;
+    --text: #333;
+    --text-muted: #666;
+    --header-bg: #233443;
+    --header-text: #fff;
+    --border: #ddd;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #121212;
+        --card-bg: #1e1e1e;
+        --text: #e0e0e0;
+        --text-muted: #999;
+        --header-bg: #233443;
+        --header-text: #fff;
+        --border: #333;
+    }
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+}
+header {
+    background: var(--header-bg);
+    color: var(--header-text);
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+header a {
+    color: var(--header-text);
+    text-decoration: none;
+    font-size: 18px;
+    opacity: 0.8;
+}
+header a:hover { opacity: 1; }
+header h1 { font-size: 16px; font-weight: 600; }
+.status-dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+}
+.status-dot.online { background: #4caf50; }
+.status-dot.offline { background: #f44336; }
+
+.container { padding: 15px 20px; max-width: 1400px; margin: 0 auto; }
+
+/* Info cards */
+.info-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 10px;
+    margin-bottom: 15px;
+}
+.info-card {
+    background: var(--card-bg);
+    border-radius: 6px;
+    padding: 12px 14px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+.info-card .label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+}
+.info-card .value {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+/* Stats cards */
+.stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 8px;
+    margin-bottom: 15px;
+}
+.stat-card {
+    background: var(--card-bg);
+    border-radius: 6px;
+    padding: 10px 12px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+    border-top: 3px solid var(--border);
+}
+.stat-card .title {
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+.stat-card .row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    margin-bottom: 2px;
+}
+.stat-card .row .lbl { color: var(--text-muted); }
+.green { color: #4caf50; }
+.orange { color: #ff9800; }
+.red { color: #f44336; }
+
+/* Period selector */
+.period-bar {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 15px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+.period-bar button {
+    background: var(--card-bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 5px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+}
+.period-bar button:hover { background: var(--border); }
+.period-bar button.active {
+    background: var(--header-bg);
+    color: var(--header-text);
+    border-color: var(--header-bg);
+}
+.period-bar .nav-btns { margin-left: auto; display: flex; gap: 4px; }
+
+/* Charts */
+.chart-card {
+    background: var(--card-bg);
+    border-radius: 6px;
+    padding: 15px;
+    margin-bottom: 15px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+.chart-card h3 {
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 10px;
+}
+.chart-container { width: 100%; min-height: 250px; }
+
+/* Disk cards */
+.disk-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px;
+    margin-bottom: 15px;
+}
+.disk-card {
+    background: var(--card-bg);
+    border-radius: 6px;
+    padding: 12px 14px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+.disk-card .disk-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+}
+.disk-card .disk-header .mount {
+    font-size: 13px;
+    font-weight: 600;
+}
+.disk-card .disk-header .pct {
+    font-size: 13px;
+    font-weight: 600;
+}
+.disk-card .disk-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+}
+.disk-bar-bg {
+    height: 8px;
+    background: var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+}
+.disk-bar-fill {
+    height: 100%;
+    border-radius: 4px;
+    transition: width 0.3s;
+}
+.disk-card .disk-sizes {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 4px;
+}
+.section-label {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+}
+.loading {
+    text-align: center;
+    padding: 40px;
+    color: var(--text-muted);
+}
+footer.legal {
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+    padding: 16px 8px 24px;
+}
+footer.legal a { color: inherit; }
+</style>
+</head>
+<body>
+<header>
+    <a href="/" title="Back to overview">&#8592;</a>
+    <h1 id="title">Loading...</h1>
+    <span class="status-dot" id="status-dot"></span>
+</header>
+<div class="container">
+    <div class="info-grid" id="info-grid"></div>
+    <div id="disk-section" style="display:none">
+        <div class="section-label">Disks</div>
+        <div class="disk-grid" id="disk-grid"></div>
+    </div>
+    <div class="stats-grid" id="stats-grid"></div>
+    <div class="period-bar" id="period-bar"></div>
+    <div class="chart-card">
+        <h3>Usage (%)</h3>
+        <div class="chart-container" id="chart-usage"></div>
+    </div>
+    <div class="chart-card">
+        <h3>Network</h3>
+        <div class="chart-container" id="chart-network"></div>
+    </div>
+    <div class="chart-card">
+        <h3>Disk IO</h3>
+        <div class="chart-container" id="chart-diskio"></div>
+    </div>
+</div>
+<div class="loading" id="loading">Loading...</div>
+<footer class="legal">
+    llamastats &middot; <a href="/source">source</a> &middot;
+    <a href="/license">AGPL-3.0</a> &middot;
+    <a href="/third-party-licenses">third-party licenses</a> &middot;
+    design adapted from <a href="https://github.com/lukastautz/ltstats" rel="noopener">ltstats</a>
+</footer>
+
+<script src="/static/apexcharts.min.js"></script>
+<script>
+const NODE_ID = decodeURIComponent(window.location.pathname.replace("/monitor/", ""));
+const PERIODS = ["6h", "12h", "24h", "3d", "7d", "14d", "28d", "3m", "6m", "1y"];
+const METRIC_NAMES = ["CPU", "IOwait", "Steal", "RAM", "Swap", "Disk", "Net RX", "Net TX", "Disk Read", "Disk Write"];
+const METRIC_COLORS = ["#1a73e8", "#f9a825", "#e53935", "#43a047", "#00897b", "#8e24aa", "#43a047", "#ff9800", "#43a047", "#ff9800"];
+
+// Chart colors for each group
+const USAGE_METRICS = [
+    {idx: 0, name: "CPU",    color: "#1a73e8"},
+    {idx: 1, name: "IOwait", color: "#f9a825"},
+    {idx: 2, name: "Steal",  color: "#e53935"},
+    {idx: 3, name: "RAM",    color: "#43a047"},
+    {idx: 4, name: "Swap",   color: "#00897b"},
+    {idx: 5, name: "Disk",   color: "#8e24aa"},
+];
+const NET_METRICS = [
+    {idx: 6, name: "Download (RX)", color: "#43a047"},
+    {idx: 7, name: "Upload (TX)",   color: "#ff9800"},
+];
+const DISKIO_METRICS = [
+    {idx: 8, name: "Read",  color: "#43a047"},
+    {idx: 9, name: "Write", color: "#ff9800"},
+];
+
+let state = { period: "24h", back: 0 };
+let charts = {};
+let refreshTimer = null;
+
+// Stat card color thresholds: [warn, crit]
+const STAT_THRESHOLDS = {
+    0: [65, 85],   // CPU
+    1: [10, 30],   // IOwait
+    2: [5, 10],    // Steal
+    3: [65, 85],   // RAM
+    4: [50, 80],   // Swap
+    5: [75, 90],   // Disk
+};
+
+function fmtBytes(v) {
+    if (v == null || v === 0) return "-";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i > 1 ? 1 : 0) + " " + units[i];
+}
+
+function fmtSpeed(v) {
+    if (v == null || v === 0) return "-";
+    const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i > 0 ? 2 : 0) + " " + units[i];
+}
+
+function fmtBits(v) {
+    if (v == null || v === 0) return "0 bps";
+    v *= 8; // bytes to bits
+    const units = ["bps", "Kbps", "Mbps", "Gbps"];
+    let i = 0;
+    while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
+    return v.toFixed(i > 0 ? 2 : 0) + " " + units[i];
+}
+
+function fmtUptime(v) {
+    if (v == null || v === 0) return "-";
+    const d = Math.floor(v / 86400);
+    const h = Math.floor((v % 86400) / 3600);
+    const m = Math.floor((v % 3600) / 60);
+    if (d > 0) return d + "d " + h + "h " + m + "m";
+    if (h > 0) return h + "h " + m + "m";
+    return m + "m";
+}
+
+// el builds an element whose text is set with textContent, never parsed as
+// HTML: label values come from the monitored nodes and are untrusted.
+function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+
+function colorClass(v, warn, crit) {
+    if (v >= crit) return "red";
+    if (v >= warn) return "orange";
+    return "green";
+}
+
+// Build period selector
+function buildPeriodBar() {
+    const bar = document.getElementById("period-bar");
+    bar.innerHTML = "";
+    PERIODS.forEach(p => {
+        const btn = document.createElement("button");
+        btn.textContent = p;
+        if (p === state.period) btn.className = "active";
+        btn.onclick = () => { state.period = p; state.back = 0; fetchData(); };
+        bar.appendChild(btn);
+    });
+    const nav = document.createElement("div");
+    nav.className = "nav-btns";
+    const older = document.createElement("button");
+    older.textContent = "← Older";
+    older.onclick = () => { state.back++; fetchData(); };
+    const newer = document.createElement("button");
+    newer.textContent = "Newer →";
+    newer.onclick = () => { if (state.back > 0) { state.back--; fetchData(); } };
+    nav.appendChild(older);
+    nav.appendChild(newer);
+    bar.appendChild(nav);
+}
+
+// Build info cards
+function buildInfoCards(info) {
+    const grid = document.getElementById("info-grid");
+    grid.innerHTML = "";
+    const cards = [
+        {label: "Provider", value: info.provider || "-"},
+        {label: "CPU", value: info.cpu_model ? info.cpu_model.replace(/\(R\)/g, "").replace(/\(TM\)/g, "").replace(/ CPU/g, "").replace(/ Processor/g, "").trim() : "-"},
+        {label: "Kernel", value: (info.kernel || "-").replace(/-cloud-amd64$/, "")},
+        {label: "Cores", value: info.cores || "-"},
+        {label: "Uptime", value: fmtUptime(info.uptime)},
+        {label: "RAM", value: fmtBytes(info.ram_total)},
+        {label: "Swap", value: fmtBytes(info.swap_total)},
+        {label: "Disk (Total)", value: fmtBytes(info.disk_total)},
+    ];
+    cards.forEach(c => {
+        const div = el("div", "info-card");
+        div.appendChild(el("div", "label", c.label));
+        div.appendChild(el("div", "value", String(c.value)));
+        grid.appendChild(div);
+    });
+}
+
+function diskBarColor(pct) {
+    if (pct >= 90) return "#e53935";
+    if (pct >= 75) return "#ff9800";
+    return "#43a047";
+}
+
+function buildDiskCards(disks) {
+    const section = document.getElementById("disk-section");
+    const grid = document.getElementById("disk-grid");
+    if (!disks || disks.length === 0) { section.style.display = "none"; return; }
+    section.style.display = "block";
+    grid.innerHTML = "";
+    disks.forEach(d => {
+        const used = d.size - d.avail;
+        const color = diskBarColor(d.used_pct);
+        const div = el("div", "disk-card");
+
+        const header = el("div", "disk-header");
+        header.appendChild(el("span", "mount", d.mountpoint));
+        const pct = el("span", "pct", d.used_pct.toFixed(1) + "%");
+        pct.style.color = color;
+        header.appendChild(pct);
+        div.appendChild(header);
+
+        div.appendChild(el("div", "disk-meta", d.device + " \u00b7 " + d.fstype));
+
+        const barBg = el("div", "disk-bar-bg");
+        const barFill = el("div", "disk-bar-fill");
+        barFill.style.width = d.used_pct + "%";
+        barFill.style.background = color;
+        barBg.appendChild(barFill);
+        div.appendChild(barBg);
+
+        const sizes = el("div", "disk-sizes");
+        sizes.appendChild(el("span", "", fmtBytes(used) + " used"));
+        sizes.appendChild(el("span", "", fmtBytes(d.size) + " total"));
+        div.appendChild(sizes);
+
+        grid.appendChild(div);
+    });
+}
+
+// Build stats cards
+function buildStatsCards(stats) {
+    const grid = document.getElementById("stats-grid");
+    grid.innerHTML = "";
+
+    METRIC_NAMES.forEach((name, i) => {
+        const div = document.createElement("div");
+        div.className = "stat-card";
+        div.style.borderTopColor = METRIC_COLORS[i];
+
+        const isPct = i <= 5;
+        const fmt = isPct ? v => v.toFixed(1) + "%" : fmtSpeed;
+
+        // Color code percentage stats (max and current)
+        const thr = isPct && STAT_THRESHOLDS[i];
+        const tone = v => thr ? colorClass(v, thr[0], thr[1]) : "";
+
+        const title = el("div", "title", name);
+        title.style.color = METRIC_COLORS[i];
+        div.appendChild(title);
+        [["Avg", stats.avg[i], ""], ["Max", stats.max[i], tone(stats.max[i])], ["Current", stats.current[i], tone(stats.current[i])]]
+            .forEach(([lbl, v, cls]) => {
+                const row = el("div", "row");
+                row.appendChild(el("span", "lbl", lbl));
+                const val = el("span");
+                val.appendChild(el("span", cls, fmt(v)));
+                row.appendChild(val);
+                div.appendChild(row);
+            });
+        grid.appendChild(div);
+    });
+}
+
+// Chart options helpers
+function isDark() {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function baseChartOpts(elId) {
+    const dark = isDark();
+    return {
+        chart: {
+            type: "line",
+            height: 250,
+            background: "transparent",
+            toolbar: { show: true, tools: { download: false } },
+            zoom: { enabled: true },
+            animations: { enabled: false },
+        },
+        stroke: { width: 1.5, curve: "straight" },
+        xaxis: {
+            type: "datetime",
+            labels: {
+                style: { colors: dark ? "#999" : "#666", fontSize: "10px" },
+                datetimeUTC: false,
+            },
+            axisBorder: { color: dark ? "#333" : "#ddd" },
+            axisTicks: { color: dark ? "#333" : "#ddd" },
+        },
+        yaxis: {
+            labels: {
+                style: { colors: dark ? "#999" : "#666", fontSize: "10px" },
+            },
+        },
+        grid: {
+            borderColor: dark ? "#333" : "#e0e0e0",
+            strokeDashArray: 3,
+        },
+        legend: {
+            position: "top",
+            horizontalAlign: "left",
+            labels: { colors: dark ? "#ccc" : "#333" },
+            fontSize: "11px",
+        },
+        tooltip: {
+            theme: dark ? "dark" : "light",
+            x: { format: "MMM dd HH:mm" },
+        },
+    };
+}
+
+// Build/update charts
+function updateCharts(data, metricOrder) {
+    const timestamps = Object.keys(data).map(Number).sort((a, b) => a - b);
+
+    // Usage chart (% metrics)
+    const usageSeries = USAGE_METRICS.map(m => ({
+        name: m.name,
+        color: m.color,
+        data: timestamps.map(t => [t * 1000, data[String(t)][m.idx]]),
+    }));
+
+    // Network chart (bytes/s -> bits/s for display)
+    const netSeries = NET_METRICS.map(m => ({
+        name: m.name,
+        color: m.color,
+        data: timestamps.map(t => {
+            const v = data[String(t)][m.idx];
+            return [t * 1000, v != null ? v * 8 : null]; // bytes to bits
+        }),
+    }));
+
+    // Disk IO chart
+    const diskioSeries = DISKIO_METRICS.map(m => ({
+        name: m.name,
+        color: m.color,
+        data: timestamps.map(t => [t * 1000, data[String(t)][m.idx]]),
+    }));
+
+    // Usage chart
+    if (charts.usage) charts.usage.destroy();
+    const usageOpts = baseChartOpts("chart-usage");
+    usageOpts.series = usageSeries;
+    usageOpts.colors = usageSeries.map(s => s.color);
+    usageOpts.yaxis.min = 0;
+    usageOpts.yaxis.max = 100;
+    usageOpts.yaxis.labels.formatter = v => v != null ? v.toFixed(0) + "%" : "";
+    usageOpts.tooltip.y = { formatter: v => v != null ? v.toFixed(1) + "%" : "-" };
+    charts.usage = new ApexCharts(document.getElementById("chart-usage"), usageOpts);
+    charts.usage.render();
+
+    // Network chart
+    if (charts.network) charts.network.destroy();
+    const netOpts = baseChartOpts("chart-network");
+    netOpts.series = netSeries;
+    netOpts.colors = netSeries.map(s => s.color);
+    netOpts.yaxis.min = 0;
+    netOpts.yaxis.labels.formatter = v => {
+        if (v == null) return "";
+        const units = ["bps", "Kbps", "Mbps", "Gbps"];
+        let i = 0, val = v;
+        while (val >= 1000 && i < units.length - 1) { val /= 1000; i++; }
+        return val.toFixed(i > 0 ? 1 : 0) + " " + units[i];
+    };
+    netOpts.tooltip.y = { formatter: v => v != null ? fmtBits(v / 8) : "-" };
+    charts.network = new ApexCharts(document.getElementById("chart-network"), netOpts);
+    charts.network.render();
+
+    // Disk IO chart
+    if (charts.diskio) charts.diskio.destroy();
+    const diskOpts = baseChartOpts("chart-diskio");
+    diskOpts.series = diskioSeries;
+    diskOpts.colors = diskioSeries.map(s => s.color);
+    diskOpts.yaxis.min = 0;
+    diskOpts.yaxis.labels.formatter = v => {
+        if (v == null) return "";
+        const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+        let i = 0, val = v;
+        while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+        return val.toFixed(i > 0 ? 1 : 0) + " " + units[i];
+    };
+    diskOpts.tooltip.y = { formatter: v => v != null ? fmtSpeed(v) : "-" };
+    charts.diskio = new ApexCharts(document.getElementById("chart-diskio"), diskOpts);
+    charts.diskio.render();
+}
+
+// Fetch detail data. Each call supersedes any request still in flight: the
+// older one is aborted, and a response is applied only if no newer request
+// has started since, so a slow reply can never paint a stale window over
+// the current period/page selection.
+let fetchGen = 0;
+let fetchAbort = null;
+
+// Auto-refresh is a single timeout armed after the latest request settles
+// (not an interval), so a slow read is never aborted by the next tick.
+async function fetchData() {
+    const gen = ++fetchGen;
+    clearTimeout(refreshTimer);
+    if (fetchAbort) fetchAbort.abort();
+    const ctrl = new AbortController();
+    fetchAbort = ctrl;
+    try {
+        const url = "/api/detail/" + encodeURIComponent(NODE_ID) + "/" + state.period + "/" + state.back;
+        const resp = await fetch(url, { signal: ctrl.signal });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const result = await resp.json();
+        if (gen !== fetchGen) return;
+
+        document.getElementById("loading").style.display = "none";
+        document.title = result.info.nodename + " - Monitor";
+        document.getElementById("title").textContent = result.info.nodename;
+
+        const dot = document.getElementById("status-dot");
+        dot.className = "status-dot " + (result.info.online ? "online" : "offline");
+
+        buildInfoCards(result.info);
+        buildDiskCards(result.info.disks);
+        buildStatsCards(result.stats);
+        buildPeriodBar();
+        updateCharts(result.data, result.metric_order);
+
+    } catch (e) {
+        if (gen !== fetchGen || e.name === "AbortError") return;
+        document.getElementById("loading").textContent = "Error: " + e.message;
+        document.getElementById("loading").style.display = "block";
+    } finally {
+        // Only the latest view schedules the next refresh, and only when
+        // showing the current window (history doesn't change).
+        if (gen === fetchGen && state.back === 0) {
+            refreshTimer = setTimeout(fetchData, 30000);
+        }
+    }
+}
+
+// Init
+buildPeriodBar();
+fetchData();
+</script>
+</body>
+</html>
