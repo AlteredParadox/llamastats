@@ -1,0 +1,7 @@
+/llamastats
+/llamastats-linux-amd64
+/llamastats-linux-arm64
+/llamastats.exe
+.scannerwork/
+coverage.out
+*.out

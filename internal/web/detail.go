@@ -1,0 +1,306 @@
+// llamastats — a Prometheus node-exporter dashboard.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+
+	"llamastats/internal/prom"
+)
+
+// periodConfig maps a period name to its window length and query step
+// (seconds). Steps are sized to return a few hundred points per window.
+var periodConfig = map[string]struct{ seconds, step int }{
+	"6h":  {21600, 60},
+	"12h": {43200, 120},
+	"24h": {86400, 240},
+	"3d":  {259200, 720},
+	"7d":  {604800, 1680},
+	"14d": {1209600, 3360},
+	"28d": {2419200, 6720},
+	"3m":  {7776000, 21600},
+	"6m":  {15552000, 43200},
+	"1y":  {31536000, 86400},
+}
+
+// metricOrder is the column order of every row in the detail data and
+// stats arrays; the page indexes into rows by position.
+var metricOrder = []string{"cpu", "iowait", "steal", "ram", "swap", "disk", "net_rx", "net_tx", "disk_read", "disk_write"}
+
+var (
+	nodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	backRe   = regexp.MustCompile(`^[0-9]+$`)
+)
+
+type detailStats struct {
+	Avg     []float64 `json:"avg"`
+	Max     []float64 `json:"max"`
+	Current []float64 `json:"current"`
+}
+
+type disk struct {
+	Device     string  `json:"device"`
+	Mountpoint string  `json:"mountpoint"`
+	FSType     string  `json:"fstype"`
+	Size       float64 `json:"size"`
+	Avail      float64 `json:"avail"`
+	UsedPct    float64 `json:"used_pct"`
+}
+
+type detailResponse struct {
+	// Info is a map, not a struct, because its key set is conditional:
+	// nodename/kernel only when uname is present, provider only when up is.
+	Info        map[string]any        `json:"info"`
+	Stats       detailStats           `json:"stats"`
+	Data        map[string][]*float64 `json:"data"`
+	MetricOrder []string              `json:"metric_order"`
+	Period      string                `json:"period"`
+	Back        int                   `json:"back"`
+}
+
+func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
+	node, period, backStr := r.PathValue("node"), r.PathValue("period"), r.PathValue("back")
+	back, err := strconv.Atoi(backStr)
+	if !backRe.MatchString(backStr) || err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if _, ok := periodConfig[period]; !ok || !nodeIDRe.MatchString(node) {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	resp := s.buildDetail(r.Context(), node, period, back)
+	if resp == nil {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		s.logger.Error("encode detail", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, body)
+}
+
+// resolveInstance maps a nodename to its instance label, falling back to a
+// uname lookup when the overview has not been built yet (cold start).
+func (s *Server) resolveInstance(ctx context.Context, node string) (string, bool) {
+	if inst, ok := s.lookupNode(node); ok {
+		return inst, true
+	}
+	for _, r := range s.prom.Instant(ctx, `node_uname_info{job="node"}`) {
+		if r.Metric["nodename"] == node {
+			inst := r.Metric["instance"]
+			s.rememberNode(node, inst)
+			return inst, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) buildDetail(ctx context.Context, node, period string, back int) *detailResponse {
+	inst, ok := s.resolveInstance(ctx, node)
+	if !ok {
+		return nil
+	}
+	cfg := periodConfig[period]
+	step, duration := cfg.step, float64(cfg.seconds)
+	ri := fmt.Sprintf("%ds", max(step*2, 120))
+
+	now := float64(s.now().UnixNano()) / 1e9
+	end := now - float64(back)*duration
+	start := end - duration
+
+	sel := func(extra string) string {
+		sel := `job="node",instance=` + prom.Quote(inst)
+		if extra != "" {
+			sel += "," + extra
+		}
+		return "{" + sel + "}"
+	}
+	rangeQueries := map[string]string{
+		"cpu":        `100 * (1 - avg(rate(node_cpu_seconds_total` + sel(`mode="idle"`) + `[` + ri + `])))`,
+		"iowait":     `100 * avg(rate(node_cpu_seconds_total` + sel(`mode="iowait"`) + `[` + ri + `]))`,
+		"steal":      `100 * avg(rate(node_cpu_seconds_total` + sel(`mode="steal"`) + `[` + ri + `]))`,
+		"ram":        `100 * (1 - node_memory_MemAvailable_bytes` + sel("") + ` / node_memory_MemTotal_bytes` + sel("") + `)`,
+		"swap":       `clamp_min(100 * (1 - node_memory_SwapFree_bytes` + sel("") + ` / node_memory_SwapTotal_bytes` + sel("") + `), 0)`,
+		"disk":       `100 * (1 - sum(node_filesystem_avail_bytes` + sel(fsTypes) + `) / sum(node_filesystem_size_bytes` + sel(fsTypes) + `))`,
+		"net_rx":     `sum(rate(node_network_receive_bytes_total` + sel(netExcluded) + `[` + ri + `]))`,
+		"net_tx":     `sum(rate(node_network_transmit_bytes_total` + sel(netExcluded) + `[` + ri + `]))`,
+		"disk_read":  `sum(rate(node_disk_read_bytes_total` + sel("") + `[` + ri + `]))`,
+		"disk_write": `sum(rate(node_disk_written_bytes_total` + sel("") + `[` + ri + `]))`,
+	}
+	infoQueries := map[string]string{
+		"uname":      `node_uname_info` + sel(""),
+		"uptime":     `node_time_seconds` + sel("") + ` - node_boot_time_seconds` + sel(""),
+		"ram_total":  `node_memory_MemTotal_bytes` + sel(""),
+		"swap_total": `node_memory_SwapTotal_bytes` + sel(""),
+		"disk_total": `sum(node_filesystem_size_bytes` + sel(fsTypes) + `)`,
+		"disk_size":  `node_filesystem_size_bytes` + sel(fsTypes),
+		"disk_avail": `node_filesystem_avail_bytes` + sel(fsTypes),
+		"cores":      `count(node_cpu_seconds_total` + sel(`mode="idle"`) + `)`,
+		"cpu_info":   `node_cpu_info` + sel(`cpu="0"`),
+		"up":         `up` + sel(""),
+	}
+
+	// Range and info queries are independent; run both sets at once.
+	var ranges map[string][]prom.Series
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ranges = s.prom.RangeAll(ctx, rangeQueries, start, end, step)
+	}()
+	info := s.prom.InstantAll(ctx, infoQueries)
+	<-done
+
+	data, stats := shapeSeries(ranges)
+	return &detailResponse{
+		Info:        shapeInfo(node, info),
+		Stats:       stats,
+		Data:        data,
+		MetricOrder: metricOrder,
+		Period:      period,
+		Back:        back,
+	}
+}
+
+// shapeSeries joins the per-metric range results into one row per
+// timestamp (null where a metric has no finite value) and computes
+// avg/max/current per metric.
+func shapeSeries(ranges map[string][]prom.Series) (map[string][]*float64, detailStats) {
+	perMetric := make([]map[int64]*float64, len(metricOrder))
+	stamps := map[int64]struct{}{}
+	for i, key := range metricOrder {
+		perMetric[i] = map[int64]*float64{}
+		series := ranges[key]
+		if len(series) == 0 {
+			continue
+		}
+		for _, p := range series[0].Values {
+			t := int64(p.Time) // truncate, as the page keys rows by whole seconds
+			stamps[t] = struct{}{}
+			if v, err := strconv.ParseFloat(p.Value, 64); err == nil && finite(v) {
+				perMetric[i][t] = &v
+			} else {
+				perMetric[i][t] = nil
+			}
+		}
+	}
+	sorted := make([]int64, 0, len(stamps))
+	for t := range stamps {
+		sorted = append(sorted, t)
+	}
+	sort.Slice(sorted, func(a, b int) bool { return sorted[a] < sorted[b] })
+
+	data := make(map[string][]*float64, len(sorted))
+	for _, t := range sorted {
+		row := make([]*float64, len(metricOrder))
+		for i := range metricOrder {
+			row[i] = perMetric[i][t]
+		}
+		data[strconv.FormatInt(t, 10)] = row
+	}
+
+	stats := detailStats{
+		Avg:     make([]float64, len(metricOrder)),
+		Max:     make([]float64, len(metricOrder)),
+		Current: make([]float64, len(metricOrder)),
+	}
+	for i := range metricOrder {
+		var sum, hi, last float64
+		n := 0
+		for _, t := range sorted { // time order, so "current" is the latest value
+			v := perMetric[i][t]
+			if v == nil {
+				continue
+			}
+			if n == 0 || *v > hi {
+				hi = *v
+			}
+			sum += *v
+			last = *v
+			n++
+		}
+		if n > 0 {
+			stats.Avg[i] = round(sum/float64(n), 2)
+			stats.Max[i] = round(hi, 2)
+			stats.Current[i] = round(last, 2)
+		}
+	}
+	return data, stats
+}
+
+// shapeInfo builds the node summary shown above the charts.
+func shapeInfo(node string, q map[string][]prom.Sample) map[string]any {
+	info := map[string]any{}
+	if u := q["uname"]; len(u) > 0 {
+		info["nodename"] = label(u[0].Metric, "nodename", node)
+		info["kernel"] = label(u[0].Metric, "release", "?")
+	}
+	info["uptime"] = firstFloat(q["uptime"])
+	info["ram_total"] = firstFloat(q["ram_total"])
+	info["swap_total"] = firstFloat(q["swap_total"])
+	info["disk_total"] = firstFloat(q["disk_total"])
+
+	avail := map[string]float64{}
+	for _, r := range q["disk_avail"] {
+		v, _ := r.Float()
+		avail[r.Metric["mountpoint"]] = orZero(v)
+	}
+	disks := make([]disk, 0, len(q["disk_size"]))
+	for _, r := range q["disk_size"] {
+		m := r.Metric
+		size, _ := r.Float()
+		size = orZero(size)
+		mount := m["mountpoint"]
+		a, ok := avail[mount]
+		if !ok {
+			a = size
+		}
+		var used float64
+		if size > 0 {
+			used = round(100*(1-a/size), 1)
+		}
+		disks = append(disks, disk{
+			Device: label(m, "device", "?"), Mountpoint: mount, FSType: label(m, "fstype", "?"),
+			Size: size, Avail: a, UsedPct: used,
+		})
+	}
+	sort.SliceStable(disks, func(a, b int) bool { return disks[a].Mountpoint < disks[b].Mountpoint })
+	info["disks"] = disks
+
+	info["cores"] = int(firstFloat(q["cores"]))
+	cpuModel := ""
+	if c := q["cpu_info"]; len(c) > 0 {
+		cpuModel = c[0].Metric["model_name"]
+	}
+	info["cpu_model"] = cpuModel
+
+	up := q["up"]
+	info["online"] = len(up) > 0 && up[0].Value == "1"
+	if len(up) > 0 {
+		info["provider"] = up[0].Metric["provider"]
+	}
+	return info
+}

@@ -1,0 +1,266 @@
+// llamastats — a Prometheus node-exporter dashboard.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+// Package web serves the llamastats dashboard: the two static pages, their
+// JSON APIs (shaped from Prometheus node-exporter data) and the AGPL legal
+// routes.
+package web
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"io/fs"
+	"log/slog"
+	"math"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"llamastats/internal/prom"
+)
+
+//go:embed static
+var staticFS embed.FS
+
+const (
+	headerContentType = "Content-Type"
+	contentTypeJSON   = "application/json"
+	contentTypeHTML   = "text/html; charset=utf-8"
+
+	// defaultCacheTTL is how long a built overview is reused. The overview
+	// fans out ~20 queries across the whole fleet, and the page polls it.
+	defaultCacheTTL = 15 * time.Second
+)
+
+// Deps are the server's collaborators, injected by main (and by tests).
+type Deps struct {
+	Prom   *prom.Client
+	Logger *slog.Logger
+
+	// Version is the stamped build version, used to pin the AGPL §13 source
+	// offer at /source to the running release.
+	Version string
+	// License and ThirdPartyLicenses are the embedded legal texts served at
+	// /license and /third-party-licenses.
+	License            []byte
+	ThirdPartyLicenses []byte
+
+	// Now and CacheTTL default to time.Now and 15s; tests override them.
+	Now      func() time.Time
+	CacheTTL time.Duration
+}
+
+// Server holds the shared state behind the handlers.
+type Server struct {
+	prom       *prom.Client
+	logger     *slog.Logger
+	version    string
+	license    []byte
+	thirdParty []byte
+	now        func() time.Time
+	cacheTTL   time.Duration
+
+	indexHTML   []byte
+	monitorHTML []byte
+
+	// cacheMu is held for the whole check-and-rebuild, so concurrent page
+	// loads with a stale cache wait for one rebuild instead of each firing
+	// their own fleet-wide query fan-out.
+	cacheMu   sync.Mutex
+	cacheBody []byte
+	cacheAt   time.Time
+
+	// nodeMap maps a nodename (the id in page URLs) to its Prometheus
+	// instance label. Replaced on every overview build; filled lazily by
+	// the detail API on a cold start.
+	nodeMu  sync.RWMutex
+	nodeMap map[string]string
+}
+
+// New builds a Server from its dependencies.
+func New(d Deps) *Server {
+	s := &Server{
+		prom:       d.Prom,
+		logger:     d.Logger,
+		version:    d.Version,
+		license:    d.License,
+		thirdParty: d.ThirdPartyLicenses,
+		now:        d.Now,
+		cacheTTL:   d.CacheTTL,
+		nodeMap:    map[string]string{},
+	}
+	if s.logger == nil {
+		s.logger = slog.New(slog.DiscardHandler)
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.cacheTTL == 0 {
+		s.cacheTTL = defaultCacheTTL
+	}
+	// Embedded at build time, so a read failure is a broken build.
+	s.indexHTML = mustRead("static/index.html")
+	s.monitorHTML = mustRead("static/monitor.html")
+	return s
+}
+
+func mustRead(name string) []byte {
+	b, err := staticFS.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// Handler returns the HTTP routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.Handle("GET /{$}", servePage(s.indexHTML))
+	mux.Handle("GET /monitor/{node}", servePage(s.monitorHTML))
+	static, _ := fs.Sub(staticFS, "static")
+	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(static))))
+
+	mux.HandleFunc("GET /api/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/detail/{node}/{period}/{back}", s.handleDetail)
+
+	// AGPL §13: the license texts and the source offer, for every user.
+	mux.Handle("GET /license", serveLegalText(s.license, "license text not embedded in this build"))
+	mux.Handle("GET /third-party-licenses", serveLegalText(s.thirdParty, "third-party notices not embedded in this build"))
+	mux.HandleFunc("GET /source", s.handleSource)
+
+	return securityHeaders(mux)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func servePage(body []byte) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerContentType, contentTypeHTML)
+		_, _ = w.Write(body)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, body []byte) {
+	w.Header().Set(headerContentType, contentTypeJSON)
+	_, _ = w.Write(body)
+}
+
+// lookupNode returns the instance for a nodename, if known.
+func (s *Server) lookupNode(node string) (string, bool) {
+	s.nodeMu.RLock()
+	defer s.nodeMu.RUnlock()
+	inst, ok := s.nodeMap[node]
+	return inst, ok
+}
+
+func (s *Server) rememberNode(node, inst string) {
+	s.nodeMu.Lock()
+	defer s.nodeMu.Unlock()
+	s.nodeMap[node] = inst
+}
+
+func (s *Server) replaceNodeMap(m map[string]string) {
+	s.nodeMu.Lock()
+	defer s.nodeMu.Unlock()
+	s.nodeMap = m
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	now := s.now()
+	if s.cacheBody != nil && now.Sub(s.cacheAt) < s.cacheTTL {
+		writeJSON(w, s.cacheBody)
+		return
+	}
+	// Detached from the request: the result is shared with every other
+	// viewer via the cache, so one client disconnecting must not cancel it.
+	body, err := json.Marshal(s.buildOverview(context.WithoutCancel(r.Context())))
+	if err != nil {
+		s.logger.Error("encode overview", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.cacheBody, s.cacheAt = body, now
+	writeJSON(w, body)
+}
+
+// ── numeric helpers ────────────────────────────────────────────────
+
+// finite reports whether v is neither NaN nor ±Inf. encoding/json refuses
+// non-finite floats, so every value headed for a response passes through
+// here or through orZero.
+func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// orZero maps NaN/±Inf to 0.
+func orZero(v float64) float64 {
+	if !finite(v) {
+		return 0
+	}
+	return v
+}
+
+// round rounds to n decimal places the way Python's round() does: correctly
+// rounded from the exact binary value, ties to even. strconv's fixed-point
+// formatting has exactly those semantics, unlike math.Round(v*10^n)/10^n,
+// which double-rounds.
+func round(v float64, n int) float64 {
+	if !finite(v) {
+		return 0
+	}
+	r, _ := strconv.ParseFloat(strconv.FormatFloat(v, 'f', n, 64), 64)
+	return r
+}
+
+// byInstance maps instant samples to instance -> value, skipping samples
+// whose value does not parse.
+func byInstance(samples []prom.Sample) map[string]float64 {
+	out := make(map[string]float64, len(samples))
+	for _, s := range samples {
+		if v, ok := s.Float(); ok {
+			out[s.Metric["instance"]] = v
+		}
+	}
+	return out
+}
+
+// label returns a label value, or def when the label is absent.
+func label(m map[string]string, key, def string) string {
+	if v, ok := m[key]; ok {
+		return v
+	}
+	return def
+}
+
+// firstFloat parses the value of the first sample, or 0 (also for NaN/Inf).
+func firstFloat(samples []prom.Sample) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	v, _ := samples[0].Float()
+	return orZero(v)
+}
