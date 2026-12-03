@@ -103,20 +103,39 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, body)
 }
 
-// resolveInstance maps a nodename to its instance label, falling back to a
-// uname lookup when the overview has not been built yet (cold start).
+// resolveInstance maps a nodename to its instance label, falling back to
+// uname + up lookups when the overview has not been built yet (cold start).
+// A host can carry several instance labels during a relabel, so the cold
+// path applies the same preference as the overview: online, then the most
+// recent scrape.
 func (s *Server) resolveInstance(ctx context.Context, node string) (string, bool) {
 	if inst, ok := s.lookupNode(node); ok {
 		return inst, true
 	}
-	for _, r := range s.prom.Instant(ctx, `node_uname_info{job="node"}`) {
-		if r.Metric["nodename"] == node {
-			inst := r.Metric["instance"]
-			s.rememberNode(node, inst)
-			return inst, true
+	raw, _ := s.prom.InstantAll(ctx, map[string]string{
+		"uname": `node_uname_info{job="node"}`,
+		"up":    `up{job="node"}`,
+	})
+	uname := map[string]unameInfo{}
+	for inst, info := range parseUname(raw["uname"]) {
+		if info.nodename == node {
+			uname[inst] = info
 		}
 	}
-	return "", false
+	if len(uname) == 0 {
+		return "", false
+	}
+	allUp := byInstance(raw["up"])
+	up, scrapeTS := map[string]float64{}, map[string]float64{}
+	for _, r := range raw["up"] {
+		scrapeTS[r.Metric["instance"]] = r.Time
+	}
+	for inst := range uname {
+		up[inst] = allUp[inst] // absent from up: counts as offline
+	}
+	inst := dedupeByNodename(up, scrapeTS, uname)[0]
+	s.rememberNode(node, inst)
+	return inst, true
 }
 
 func (s *Server) buildDetail(ctx context.Context, node, period string, back int) *detailResponse {
@@ -171,7 +190,7 @@ func (s *Server) buildDetail(ctx context.Context, node, period string, back int)
 		defer close(done)
 		ranges = s.prom.RangeAll(ctx, rangeQueries, start, end, step)
 	}()
-	info := s.prom.InstantAll(ctx, infoQueries)
+	info, _ := s.prom.InstantAll(ctx, infoQueries)
 	<-done
 
 	data, stats := shapeSeries(ranges)
@@ -192,20 +211,7 @@ func shapeSeries(ranges map[string][]prom.Series) (map[string][]*float64, detail
 	perMetric := make([]map[int64]*float64, len(metricOrder))
 	stamps := map[int64]struct{}{}
 	for i, key := range metricOrder {
-		perMetric[i] = map[int64]*float64{}
-		series := ranges[key]
-		if len(series) == 0 {
-			continue
-		}
-		for _, p := range series[0].Values {
-			t := int64(p.Time) // truncate, as the page keys rows by whole seconds
-			stamps[t] = struct{}{}
-			if v, err := strconv.ParseFloat(p.Value, 64); err == nil && finite(v) {
-				perMetric[i][t] = &v
-			} else {
-				perMetric[i][t] = nil
-			}
-		}
+		perMetric[i] = parsePoints(ranges[key], stamps)
 	}
 	sorted := make([]int64, 0, len(stamps))
 	for t := range stamps {
@@ -214,10 +220,14 @@ func shapeSeries(ranges map[string][]prom.Series) (map[string][]*float64, detail
 	sort.Slice(sorted, func(a, b int) bool { return sorted[a] < sorted[b] })
 
 	data := make(map[string][]*float64, len(sorted))
+	columns := make([][]float64, len(metricOrder)) // finite values, time order
 	for _, t := range sorted {
 		row := make([]*float64, len(metricOrder))
 		for i := range metricOrder {
 			row[i] = perMetric[i][t]
+			if row[i] != nil {
+				columns[i] = append(columns[i], *row[i])
+			}
 		}
 		data[strconv.FormatInt(t, 10)] = row
 	}
@@ -227,28 +237,43 @@ func shapeSeries(ranges map[string][]prom.Series) (map[string][]*float64, detail
 		Max:     make([]float64, len(metricOrder)),
 		Current: make([]float64, len(metricOrder)),
 	}
-	for i := range metricOrder {
-		var sum, hi, last float64
-		n := 0
-		for _, t := range sorted { // time order, so "current" is the latest value
-			v := perMetric[i][t]
-			if v == nil {
-				continue
-			}
-			if n == 0 || *v > hi {
-				hi = *v
-			}
-			sum += *v
-			last = *v
-			n++
-		}
-		if n > 0 {
-			stats.Avg[i] = round(sum/float64(n), 2)
-			stats.Max[i] = round(hi, 2)
-			stats.Current[i] = round(last, 2)
-		}
+	for i, col := range columns {
+		stats.Avg[i], stats.Max[i], stats.Current[i] = summarize(col)
 	}
 	return data, stats
+}
+
+// parsePoints reads the first series of a range result into timestamp ->
+// value (nil where the value is missing or non-finite), recording every
+// timestamp seen in stamps.
+func parsePoints(series []prom.Series, stamps map[int64]struct{}) map[int64]*float64 {
+	out := map[int64]*float64{}
+	if len(series) == 0 {
+		return out
+	}
+	for _, p := range series[0].Values {
+		t := int64(p.Time) // truncate, as the page keys rows by whole seconds
+		stamps[t] = struct{}{}
+		out[t] = nil
+		if v, err := strconv.ParseFloat(p.Value, 64); err == nil && finite(v) {
+			out[t] = &v
+		}
+	}
+	return out
+}
+
+// summarize returns avg, max and latest of values in time order (all 0
+// when empty), each rounded to 2 places.
+func summarize(values []float64) (avg, hi, current float64) {
+	if len(values) == 0 {
+		return 0, 0, 0
+	}
+	sum, hi := 0.0, values[0]
+	for _, v := range values {
+		sum += v
+		hi = max(hi, v)
+	}
+	return round(sum/float64(len(values)), 2), round(hi, 2), round(values[len(values)-1], 2)
 }
 
 // shapeInfo builds the node summary shown above the charts.

@@ -194,11 +194,11 @@ footer.legal a { color: inherit; }
         Updated: <span id="updated">-</span> &nbsp;|&nbsp;
         <span id="counts"></span>
     </span>
-    <input type="text" id="filter" placeholder="Filter nodes..." oninput="applyFilter()">
+    <input type="text" id="filter" placeholder="Filter nodes..." aria-label="Filter nodes" oninput="applyFilter()">
 </div>
 <div class="table-wrap">
     <table>
-        <thead id="thead"></thead>
+        <thead id="thead"><tr><th scope="col">Node</th></tr></thead>
         <tbody id="tbody"></tbody>
     </table>
 </div>
@@ -468,10 +468,20 @@ async function fetchData() {
         const data = await resp.json();
         monitors = data.monitors;
         document.getElementById("loading").style.display = "none";
-        document.getElementById("updated").textContent = new Date().toLocaleTimeString();
-        document.getElementById("counts").innerHTML =
-            data.total + " total" +
-            (data.offline > 0 ? ', <span class="offline-count">' + data.offline + " offline</span>" : "");
+        // A stale snapshot means Prometheus is unreachable and the server is
+        // serving the last good overview; show when that was taken.
+        document.getElementById("updated").textContent = data.stale
+            ? new Date(data.stale_since * 1000).toLocaleTimeString() + " (stale: Prometheus unreachable)"
+            : new Date().toLocaleTimeString();
+        const counts = document.getElementById("counts");
+        counts.textContent = data.total + " total";
+        if (data.offline > 0) {
+            counts.appendChild(document.createTextNode(", "));
+            const off = document.createElement("span");
+            off.className = "offline-count";
+            off.textContent = data.offline + " offline";
+            counts.appendChild(off);
+        }
         renderTable();
     } catch (e) {
         document.getElementById("loading").textContent = "Error loading data: " + e.message;

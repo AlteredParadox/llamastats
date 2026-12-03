@@ -140,12 +140,20 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, timeou
 	return &out, nil
 }
 
-// Instant runs an instant query. Any failure yields nil.
+// Instant runs an instant query. Any failure yields nil (and is logged);
+// use Query to tell a failure from an empty result.
 func (c *Client) Instant(ctx context.Context, query string) []Sample {
+	out, _ := c.Query(ctx, query)
+	return out
+}
+
+// Query runs an instant query, reporting failure. A failed query returns a
+// nil slice and the error; a successful one a non-nil (maybe empty) slice.
+func (c *Client) Query(ctx context.Context, query string) ([]Sample, error) {
 	resp, err := c.get(ctx, "/api/v1/query", url.Values{"query": {query}}, instantTimeout)
 	if err != nil {
 		c.logger.Warn("prometheus instant query failed", "query", query, "err", err)
-		return nil
+		return nil, err
 	}
 	out := make([]Sample, 0, len(resp.Data.Result))
 	for _, r := range resp.Data.Result {
@@ -158,7 +166,7 @@ func (c *Client) Instant(ctx context.Context, query string) []Sample {
 		}
 		out = append(out, s)
 	}
-	return out
+	return out, nil
 }
 
 // Range runs a range query over [start, end] at the given step (seconds).
@@ -214,13 +222,30 @@ func Parallel[T any](keys []string, fn func(key string) T) map[string]T {
 	return out
 }
 
-// InstantAll runs a set of named instant queries in parallel.
-func (c *Client) InstantAll(ctx context.Context, queries map[string]string) map[string][]Sample {
+// InstantAll runs a set of named instant queries in parallel. Failed
+// queries yield nil results and are listed in failed.
+func (c *Client) InstantAll(ctx context.Context, queries map[string]string) (results map[string][]Sample, failed map[string]error) {
 	keys := make([]string, 0, len(queries))
 	for k := range queries {
 		keys = append(keys, k)
 	}
-	return Parallel(keys, func(k string) []Sample { return c.Instant(ctx, queries[k]) })
+	type res struct {
+		samples []Sample
+		err     error
+	}
+	all := Parallel(keys, func(k string) res {
+		s, err := c.Query(ctx, queries[k])
+		return res{s, err}
+	})
+	results = make(map[string][]Sample, len(all))
+	failed = map[string]error{}
+	for k, r := range all {
+		results[k] = r.samples
+		if r.err != nil {
+			failed[k] = r.err
+		}
+	}
+	return results, failed
 }
 
 // RangeAll runs a set of named range queries in parallel.

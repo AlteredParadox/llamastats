@@ -358,6 +358,15 @@ function fmtUptime(v) {
     return m + "m";
 }
 
+// el builds an element whose text is set with textContent, never parsed as
+// HTML: label values come from the monitored nodes and are untrusted.
+function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+
 function colorClass(v, warn, crit) {
     if (v >= crit) return "red";
     if (v >= warn) return "orange";
@@ -403,9 +412,9 @@ function buildInfoCards(info) {
         {label: "Disk (Total)", value: fmtBytes(info.disk_total)},
     ];
     cards.forEach(c => {
-        const div = document.createElement("div");
-        div.className = "info-card";
-        div.innerHTML = '<div class="label">' + c.label + '</div><div class="value">' + c.value + '</div>';
+        const div = el("div", "info-card");
+        div.appendChild(el("div", "label", c.label));
+        div.appendChild(el("div", "value", String(c.value)));
         grid.appendChild(div);
     });
 }
@@ -425,19 +434,29 @@ function buildDiskCards(disks) {
     disks.forEach(d => {
         const used = d.size - d.avail;
         const color = diskBarColor(d.used_pct);
-        const div = document.createElement("div");
-        div.className = "disk-card";
-        div.innerHTML =
-            '<div class="disk-header">' +
-                '<span class="mount">' + d.mountpoint + '</span>' +
-                '<span class="pct" style="color:' + color + '">' + d.used_pct.toFixed(1) + '%</span>' +
-            '</div>' +
-            '<div class="disk-meta">' + d.device + ' &middot; ' + d.fstype + '</div>' +
-            '<div class="disk-bar-bg"><div class="disk-bar-fill" style="width:' + d.used_pct + '%;background:' + color + '"></div></div>' +
-            '<div class="disk-sizes">' +
-                '<span>' + fmtBytes(used) + ' used</span>' +
-                '<span>' + fmtBytes(d.size) + ' total</span>' +
-            '</div>';
+        const div = el("div", "disk-card");
+
+        const header = el("div", "disk-header");
+        header.appendChild(el("span", "mount", d.mountpoint));
+        const pct = el("span", "pct", d.used_pct.toFixed(1) + "%");
+        pct.style.color = color;
+        header.appendChild(pct);
+        div.appendChild(header);
+
+        div.appendChild(el("div", "disk-meta", d.device + " \u00b7 " + d.fstype));
+
+        const barBg = el("div", "disk-bar-bg");
+        const barFill = el("div", "disk-bar-fill");
+        barFill.style.width = d.used_pct + "%";
+        barFill.style.background = color;
+        barBg.appendChild(barFill);
+        div.appendChild(barBg);
+
+        const sizes = el("div", "disk-sizes");
+        sizes.appendChild(el("span", "", fmtBytes(used) + " used"));
+        sizes.appendChild(el("span", "", fmtBytes(d.size) + " total"));
+        div.appendChild(sizes);
+
         grid.appendChild(div);
     });
 }
@@ -455,22 +474,22 @@ function buildStatsCards(stats) {
         const isPct = i <= 5;
         const fmt = isPct ? v => v.toFixed(1) + "%" : fmtSpeed;
 
-        let avgHtml = fmt(stats.avg[i]);
-        let maxHtml = fmt(stats.max[i]);
-        let curHtml = fmt(stats.current[i]);
+        // Color code percentage stats (max and current)
+        const thr = isPct && STAT_THRESHOLDS[i];
+        const tone = v => thr ? colorClass(v, thr[0], thr[1]) : "";
 
-        // Color code percentage stats
-        if (isPct && STAT_THRESHOLDS[i]) {
-            const [w, c] = STAT_THRESHOLDS[i];
-            curHtml = '<span class="' + colorClass(stats.current[i], w, c) + '">' + curHtml + '</span>';
-            maxHtml = '<span class="' + colorClass(stats.max[i], w, c) + '">' + maxHtml + '</span>';
-        }
-
-        div.innerHTML =
-            '<div class="title" style="color:' + METRIC_COLORS[i] + '">' + name + '</div>' +
-            '<div class="row"><span class="lbl">Avg</span><span>' + avgHtml + '</span></div>' +
-            '<div class="row"><span class="lbl">Max</span><span>' + maxHtml + '</span></div>' +
-            '<div class="row"><span class="lbl">Current</span><span>' + curHtml + '</span></div>';
+        const title = el("div", "title", name);
+        title.style.color = METRIC_COLORS[i];
+        div.appendChild(title);
+        [["Avg", stats.avg[i], ""], ["Max", stats.max[i], tone(stats.max[i])], ["Current", stats.current[i], tone(stats.current[i])]]
+            .forEach(([lbl, v, cls]) => {
+                const row = el("div", "row");
+                row.appendChild(el("span", "lbl", lbl));
+                const val = el("span");
+                val.appendChild(el("span", cls, fmt(v)));
+                row.appendChild(val);
+                div.appendChild(row);
+            });
         grid.appendChild(div);
     });
 }
@@ -598,13 +617,24 @@ function updateCharts(data, metricOrder) {
     charts.diskio.render();
 }
 
-// Fetch detail data
+// Fetch detail data. Each call supersedes any request still in flight: the
+// older one is aborted, and a response is applied only if no newer request
+// has started since, so a slow reply can never paint a stale window over
+// the current period/page selection.
+let fetchGen = 0;
+let fetchAbort = null;
+
 async function fetchData() {
+    const gen = ++fetchGen;
+    if (fetchAbort) fetchAbort.abort();
+    const ctrl = new AbortController();
+    fetchAbort = ctrl;
     try {
         const url = "/api/detail/" + encodeURIComponent(NODE_ID) + "/" + state.period + "/" + state.back;
-        const resp = await fetch(url);
+        const resp = await fetch(url, { signal: ctrl.signal });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         const result = await resp.json();
+        if (gen !== fetchGen) return;
 
         document.getElementById("loading").style.display = "none";
         document.title = result.info.nodename + " - Monitor";
@@ -625,6 +655,7 @@ async function fetchData() {
             refreshTimer = setInterval(fetchData, 30000);
         }
     } catch (e) {
+        if (gen !== fetchGen || e.name === "AbortError") return;
         document.getElementById("loading").textContent = "Error: " + e.message;
         document.getElementById("loading").style.display = "block";
     }

@@ -21,6 +21,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ const fakeTime = 1796300000.5
 type fakeProm struct {
 	srv      *httptest.Server
 	requests atomic.Int64
+	fail     atomic.Bool // answer every query with HTTP 500
 	mu       sync.Mutex
 	queries  []string
 }
@@ -93,6 +95,10 @@ func matrix(metric m, points ...[2]any) any {
 
 func (f *fakeProm) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests.Add(1)
+	if f.fail.Load() {
+		http.Error(w, "down", http.StatusInternalServerError)
+		return
+	}
 	q := r.URL.Query().Get("query")
 	f.mu.Lock()
 	f.queries = append(f.queries, q)
@@ -271,7 +277,7 @@ func TestOverviewCache(t *testing.T) {
 	}
 	c.add(16 * time.Second)
 	get(t, h, "/api/overview")
-	if got := f.requests.Load(); got == n {
+	if f.requests.Load() == n {
 		t.Error("stale cache was not rebuilt")
 	}
 }
@@ -308,6 +314,25 @@ func TestDetail(t *testing.T) {
 		t.Errorf("metric_order = %v", out["metric_order"])
 	}
 
+	checkDetailSeries(t, out)
+	checkDetailInfo(t, out["info"].(map[string]any))
+
+	// The rate window is max(2*step, 120s): 6h has a 60s step -> 120s.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	found := false
+	for _, q := range f.queries {
+		if strings.Contains(q, `instance="alpha:9100"`) && strings.Contains(q, "[120s]") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("no range query used the alpha instance with a 120s rate window")
+	}
+}
+
+func checkDetailSeries(t *testing.T, out map[string]any) {
+	t.Helper()
 	data := out["data"].(map[string]any)
 	want := map[string]string{
 		"1796299969": `[1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5]`,
@@ -334,8 +359,10 @@ func TestDetail(t *testing.T) {
 	if cur := stats["current"].([]any)[9]; cur != 2.25 {
 		t.Errorf("current = %v", cur)
 	}
+}
 
-	info := out["info"].(map[string]any)
+func checkDetailInfo(t *testing.T, info map[string]any) {
+	t.Helper()
 	wantInfo := map[string]any{
 		"nodename": "alpha", "kernel": "6.8", "online": true, "provider": "ovh", "cores": 33.0,
 		"cpu_model": "EPYC", "uptime": 33.35, "ram_total": 33.35, "swap_total": 33.35, "disk_total": 33.35,
@@ -351,19 +378,6 @@ func TestDetail(t *testing.T) {
 		`{"avail":0,"device":"z","fstype":"zfs","mountpoint":"/z","size":0,"used_pct":0}]`
 	if disks != wantDisks {
 		t.Errorf("disks = %s\nwant    %s", disks, wantDisks)
-	}
-
-	// The rate window is max(2*step, 120s): 6h has a 60s step -> 120s.
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	found := false
-	for _, q := range f.queries {
-		if strings.Contains(q, `instance="alpha:9100"`) && strings.Contains(q, "[120s]") {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("no range query used the alpha instance with a 120s rate window")
 	}
 }
 
@@ -433,11 +447,13 @@ func TestDetailStatus(t *testing.T) {
 	}
 }
 
+// With Prometheus unreachable and no earlier snapshot, the overview is a
+// 503, not an empty fleet that would read as "every host vanished".
 func TestPrometheusDown(t *testing.T) {
 	s := New(Deps{Prom: prom.New("http://127.0.0.1:1", nil)})
-	out := decode(t, get(t, s.Handler(), "/api/overview"))
-	if js(out) != `{"monitors":[],"offline":0,"online":0,"total":0}` {
-		t.Errorf("overview with prometheus down = %s", js(out))
+	rec := get(t, s.Handler(), "/api/overview")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get(headerContentType) != contentTypeJSON {
+		t.Errorf("overview with prometheus down = %d %q", rec.Code, rec.Body.String())
 	}
 	if code := get(t, s.Handler(), "/api/detail/alpha/6h/0").Code; code != http.StatusNotFound {
 		t.Errorf("detail with prometheus down = %d, want 404", code)
@@ -488,6 +504,78 @@ func TestRound(t *testing.T) {
 	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
 		if got := round(bad, 1); got != 0 {
 			t.Errorf("round(%v) = %v, want 0", bad, got)
+		}
+	}
+}
+
+// An outage after a good build serves that snapshot flagged stale, keeps
+// the node map, and recovers once Prometheus is back.
+func TestOverviewOutageServesStaleSnapshot(t *testing.T) {
+	s, f, c := newTestServer(t)
+	h := s.Handler()
+	good := decode(t, get(t, h, "/api/overview"))
+	builtAt := c.now()
+
+	f.fail.Store(true)
+	c.add(time.Minute)
+	stale := decode(t, get(t, h, "/api/overview"))
+	if stale["stale"] != true || stale["stale_since"] != float64(builtAt.Unix()) {
+		t.Errorf("stale flags = %v / %v", stale["stale"], stale["stale_since"])
+	}
+	if js(stale["monitors"]) != js(good["monitors"]) || stale["total"] != good["total"] {
+		t.Error("stale reply does not carry the last good fleet")
+	}
+	if inst, ok := s.lookupNode("delta"); !ok || inst != "delta.example:9100" {
+		t.Errorf("outage cleared the node map: %q %v", inst, ok)
+	}
+
+	// The stale reply is cached like a good one: no rebuild within the TTL.
+	n := f.requests.Load()
+	get(t, h, "/api/overview")
+	if f.requests.Load() != n {
+		t.Error("outage reply was not cached")
+	}
+
+	f.fail.Store(false)
+	c.add(time.Minute)
+	fresh := decode(t, get(t, h, "/api/overview"))
+	if _, ok := fresh["stale"]; ok {
+		t.Error("recovered overview still flagged stale")
+	}
+}
+
+// A cold detail request for a host seen under two instance labels uses the
+// live one, the same choice the overview makes.
+func TestDetailColdStartPrefersLiveInstance(t *testing.T) {
+	s, f, _ := newTestServer(t)
+	decode(t, get(t, s.Handler(), "/api/detail/delta/6h/0"))
+	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
+		t.Errorf("cold start resolved delta to %q", inst)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, q := range f.queries {
+		if strings.Contains(q, `"10.0.0.4:9100"`) {
+			t.Fatalf("detail queried the stale instance: %s", q)
+		}
+	}
+}
+
+// Label values come from the monitored nodes, so the pages must never parse
+// them as markup. Guard: no innerHTML/outerHTML assignment other than
+// clearing with "", and no insertAdjacentHTML / document.write at all.
+func TestPagesNeverAssignMarkup(t *testing.T) {
+	assign := regexp.MustCompile(`\.(innerHTML|outerHTML)\s*\+?=\s*([^;]*);`)
+	banned := regexp.MustCompile(`insertAdjacentHTML|document\.write`)
+	for _, name := range []string{"static/index.html", "static/monitor.html"} {
+		page := string(mustRead(name))
+		for _, m := range assign.FindAllStringSubmatch(page, -1) {
+			if strings.TrimSpace(m[2]) != `""` {
+				t.Errorf("%s: markup assignment %q; build elements and set textContent instead", name, m[0])
+			}
+		}
+		if loc := banned.FindString(page); loc != "" {
+			t.Errorf("%s: uses %s", name, loc)
 		}
 	}
 }

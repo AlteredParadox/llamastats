@@ -18,6 +18,7 @@ package prom
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,7 +53,7 @@ func TestInstant(t *testing.T) {
 	if v, ok := got[0].Float(); !ok || v != 1 {
 		t.Errorf("Float = %v %v", v, ok)
 	}
-	if v, ok := got[1].Float(); !ok || v == v { // NaN parses, and NaN != NaN
+	if v, ok := got[1].Float(); !ok || !math.IsNaN(v) {
 		t.Errorf("NaN sample Float = %v %v", v, ok)
 	}
 	if got[2].Metric == nil {
@@ -121,7 +122,10 @@ func TestAll(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"} {
 		qs[k] = "q_" + k
 	}
-	inst := c.InstantAll(context.Background(), qs)
+	inst, failed := c.InstantAll(context.Background(), qs)
+	if len(failed) != 0 {
+		t.Errorf("failed = %v", failed)
+	}
 	rng := c.RangeAll(context.Background(), qs, 0, 1, 1)
 	for k, q := range qs {
 		if inst[k][0].Metric["q"] != q || rng[k][0].Metric["q"] != q {

@@ -18,6 +18,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -71,7 +72,14 @@ type overviewResponse struct {
 	Total    int   `json:"total"`
 	Online   int   `json:"online"`
 	Offline  int   `json:"offline"`
+	// Stale marks the last good snapshot served while Prometheus is
+	// unreachable; StaleSince is when that snapshot was taken (unix).
+	Stale      bool    `json:"stale,omitempty"`
+	StaleSince float64 `json:"stale_since,omitempty"`
 }
+
+// errPrometheusUnavailable means the fleet could not be listed at all.
+var errPrometheusUnavailable = errors.New("prometheus unavailable: the up query failed")
 
 type onlineMonitor struct {
 	ID         string  `json:"id"`
@@ -111,135 +119,179 @@ type offlineMonitor struct {
 
 type unameInfo struct{ nodename, kernel string }
 
-func (s *Server) buildOverview(ctx context.Context) overviewResponse {
-	raw := s.prom.InstantAll(ctx, overviewQueries)
+// numericKeys are the overview queries that yield one number per instance.
+var numericKeys = []string{"cpu_count", "cpu_pct", "iowait_pct", "steal_pct", "ram_total", "ram_pct",
+	"swap_total", "swap_pct", "disk_total", "disk_pct", "net_rx", "net_tx", "disk_read", "disk_write", "uptime"}
 
-	upMap := byInstance(raw["up"])
-	scrapeTS := map[string]float64{}
-	provider := map[string]string{}
-	for _, r := range raw["up"] {
-		inst := r.Metric["instance"]
-		scrapeTS[inst] = r.Time
-		provider[inst] = r.Metric["provider"]
-	}
+// fleet is the overview query results, indexed by instance.
+type fleet struct {
+	up       map[string]float64
+	scrapeTS map[string]float64
+	provider map[string]string
+	uname    map[string]unameInfo
+	dmi      map[string]string
+	cpuModel map[string]string
+	num      map[string]map[string]float64
+}
 
-	uname := map[string]unameInfo{}
-	for _, r := range raw["uname"] {
+func parseUname(samples []prom.Sample) map[string]unameInfo {
+	out := map[string]unameInfo{}
+	for _, r := range samples {
 		m := r.Metric
-		uname[m["instance"]] = unameInfo{
+		out[m["instance"]] = unameInfo{
 			nodename: label(m, "nodename", label(m, "instance", "?")),
 			kernel:   label(m, "release", "?"),
 		}
 	}
+	return out
+}
 
-	// Offline nodes drop out of the instant uname/provider results; recover
-	// their last known values from the past 30 days.
+// labelByInstance maps instance -> the given label. With firstWins, the
+// first series per instance is kept (node_cpu_info has one per core);
+// otherwise the last.
+func labelByInstance(samples []prom.Sample, key string, firstWins bool) map[string]string {
+	out := map[string]string{}
+	for _, r := range samples {
+		inst := r.Metric["instance"]
+		if _, seen := out[inst]; seen && firstWins {
+			continue
+		}
+		out[inst] = r.Metric[key]
+	}
+	return out
+}
+
+func parseFleet(raw map[string][]prom.Sample) *fleet {
+	f := &fleet{
+		up:       byInstance(raw["up"]),
+		scrapeTS: map[string]float64{},
+		provider: map[string]string{},
+		uname:    parseUname(raw["uname"]),
+		dmi:      labelByInstance(raw["dmi"], "system_vendor", false),
+		cpuModel: labelByInstance(raw["cpu_info"], "model_name", true),
+		num:      map[string]map[string]float64{},
+	}
+	for _, r := range raw["up"] {
+		inst := r.Metric["instance"]
+		f.scrapeTS[inst] = r.Time
+		f.provider[inst] = r.Metric["provider"]
+	}
+	for _, k := range numericKeys {
+		f.num[k] = byInstance(raw[k])
+	}
+	return f
+}
+
+// recoverOffline fills in uname and provider for offline nodes, which drop
+// out of the instant results, from their last known values in the past
+// 30 days.
+func (s *Server) recoverOffline(ctx context.Context, f *fleet) {
 	var needUname, needProvider []string
-	for inst, v := range upMap {
+	for inst, v := range f.up {
 		if v == 1 {
 			continue
 		}
-		if _, ok := uname[inst]; !ok {
+		if _, ok := f.uname[inst]; !ok {
 			needUname = append(needUname, inst)
 		}
-		if provider[inst] == "" {
+		if f.provider[inst] == "" {
 			needProvider = append(needProvider, inst)
 		}
 	}
-	lastUname := prom.Parallel(needUname, func(inst string) []prom.Sample {
-		return s.prom.Instant(ctx, `last_over_time(node_uname_info{job="node",instance=`+prom.Quote(inst)+`}[30d])`)
-	})
-	for inst, res := range lastUname {
+	last := func(metric string) func(string) []prom.Sample {
+		return func(inst string) []prom.Sample {
+			return s.prom.Instant(ctx, `last_over_time(`+metric+`{job="node",instance=`+prom.Quote(inst)+`}[30d])`)
+		}
+	}
+	for inst, res := range prom.Parallel(needUname, last("node_uname_info")) {
 		if len(res) > 0 {
 			m := res[0].Metric
-			uname[inst] = unameInfo{nodename: label(m, "nodename", inst), kernel: label(m, "release", "?")}
+			f.uname[inst] = unameInfo{nodename: label(m, "nodename", inst), kernel: label(m, "release", "?")}
 		}
 	}
-	lastUp := prom.Parallel(needProvider, func(inst string) []prom.Sample {
-		return s.prom.Instant(ctx, `last_over_time(up{job="node",instance=`+prom.Quote(inst)+`}[30d])`)
-	})
-	for inst, res := range lastUp {
+	for inst, res := range prom.Parallel(needProvider, last("up")) {
 		if len(res) > 0 {
-			provider[inst] = res[0].Metric["provider"]
+			f.provider[inst] = res[0].Metric["provider"]
 		}
 	}
+}
 
-	dmi := map[string]string{}
-	for _, r := range raw["dmi"] {
-		dmi[r.Metric["instance"]] = r.Metric["system_vendor"]
+func (f *fleet) online(inst string) onlineMonitor {
+	v := func(k string) float64 { return orZero(f.num[k][inst]) }
+	info := f.unameOf(inst)
+	return onlineMonitor{
+		ID: info.nodename, Name: info.nodename, Online: true,
+		Provider:   f.provider[inst],
+		Kernel:     info.kernel,
+		CPUModel:   f.cpuModel[inst],
+		VMVendor:   f.dmi[inst],
+		Cores:      int(v("cpu_count")),
+		Uptime:     v("uptime"),
+		CPUPct:     round(v("cpu_pct"), 1),
+		IOWaitPct:  round(v("iowait_pct"), 1),
+		StealPct:   round(v("steal_pct"), 1),
+		RAMTotal:   v("ram_total"),
+		RAMPct:     round(v("ram_pct"), 1),
+		SwapTotal:  v("swap_total"),
+		SwapPct:    round(v("swap_pct"), 1),
+		DiskTotal:  v("disk_total"),
+		DiskPct:    round(v("disk_pct"), 1),
+		NetRx:      v("net_rx"),
+		NetTx:      v("net_tx"),
+		DiskRead:   v("disk_read"),
+		DiskWrite:  v("disk_write"),
+		LastScrape: f.scrapeTS[inst],
 	}
-	// node_cpu_info has one series per core; the first one wins.
-	cpuModel := map[string]string{}
-	for _, r := range raw["cpu_info"] {
-		inst := r.Metric["instance"]
-		if _, ok := cpuModel[inst]; !ok {
-			cpuModel[inst] = r.Metric["model_name"]
-		}
+}
+
+// unameOf returns an instance's uname info, defaulting the nodename to the
+// instance label itself.
+func (f *fleet) unameOf(inst string) unameInfo {
+	if info, ok := f.uname[inst]; ok {
+		return info
 	}
+	return unameInfo{nodename: inst, kernel: "?"}
+}
 
-	num := map[string]map[string]float64{}
-	for _, k := range []string{"cpu_count", "cpu_pct", "iowait_pct", "steal_pct", "ram_total", "ram_pct",
-		"swap_total", "swap_pct", "disk_total", "disk_pct", "net_rx", "net_tx", "disk_read", "disk_write", "uptime"} {
-		num[k] = byInstance(raw[k])
+// buildOverview queries the fleet. It fails only when the up query itself
+// fails: that is the list of hosts, so without it an empty fleet would be
+// indistinguishable from an outage. Other failed queries just leave their
+// columns at zero, as before.
+func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
+	raw, failed := s.prom.InstantAll(ctx, overviewQueries)
+	if failed["up"] != nil {
+		return overviewResponse{}, errPrometheusUnavailable
 	}
+	f := parseFleet(raw)
+	s.recoverOffline(ctx, f)
+	instances := dedupeByNodename(f.up, f.scrapeTS, f.uname)
 
-	instances := dedupeByNodename(upMap, scrapeTS, uname)
-
-	nodeMap := make(map[string]string, len(instances))
 	var offline []string
 	for _, inst := range instances {
-		if upMap[inst] != 1 {
+		if f.up[inst] != 1 {
 			offline = append(offline, inst)
 		}
 	}
 	since := prom.Parallel(offline, func(inst string) *float64 { return s.offlineSince(ctx, inst) })
 
+	nodeMap := make(map[string]string, len(instances))
 	resp := overviewResponse{Monitors: make([]any, 0, len(instances))}
 	for _, inst := range instances {
-		info, ok := uname[inst]
-		if !ok {
-			info = unameInfo{nodename: inst, kernel: "?"}
-		}
-		nodeMap[info.nodename] = inst
-
-		if upMap[inst] != 1 {
-			resp.Offline++
-			resp.Monitors = append(resp.Monitors, offlineMonitor{
-				ID: info.nodename, Name: info.nodename, Provider: provider[inst],
-				OfflineSince: since[inst],
-			})
+		name := f.unameOf(inst).nodename
+		nodeMap[name] = inst
+		if f.up[inst] == 1 {
+			resp.Online++
+			resp.Monitors = append(resp.Monitors, f.online(inst))
 			continue
 		}
-
-		v := func(k string) float64 { return orZero(num[k][inst]) }
-		resp.Online++
-		resp.Monitors = append(resp.Monitors, onlineMonitor{
-			ID: info.nodename, Name: info.nodename, Online: true,
-			Provider:   provider[inst],
-			Kernel:     info.kernel,
-			CPUModel:   cpuModel[inst],
-			VMVendor:   dmi[inst],
-			Cores:      int(v("cpu_count")),
-			Uptime:     v("uptime"),
-			CPUPct:     round(v("cpu_pct"), 1),
-			IOWaitPct:  round(v("iowait_pct"), 1),
-			StealPct:   round(v("steal_pct"), 1),
-			RAMTotal:   v("ram_total"),
-			RAMPct:     round(v("ram_pct"), 1),
-			SwapTotal:  v("swap_total"),
-			SwapPct:    round(v("swap_pct"), 1),
-			DiskTotal:  v("disk_total"),
-			DiskPct:    round(v("disk_pct"), 1),
-			NetRx:      v("net_rx"),
-			NetTx:      v("net_tx"),
-			DiskRead:   v("disk_read"),
-			DiskWrite:  v("disk_write"),
-			LastScrape: scrapeTS[inst],
+		resp.Offline++
+		resp.Monitors = append(resp.Monitors, offlineMonitor{
+			ID: name, Name: name, Provider: f.provider[inst], OfflineSince: since[inst],
 		})
 	}
 	resp.Total = len(resp.Monitors)
 	s.replaceNodeMap(nodeMap)
-	return resp
+	return resp, nil
 }
 
 // dedupeByNodename keeps one instance per host. The same host can appear

@@ -80,10 +80,16 @@ type Server struct {
 
 	// cacheMu is held for the whole check-and-rebuild, so concurrent page
 	// loads with a stale cache wait for one rebuild instead of each firing
-	// their own fleet-wide query fan-out.
-	cacheMu   sync.Mutex
-	cacheBody []byte
-	cacheAt   time.Time
+	// their own fleet-wide query fan-out. The cached reply may be a stale
+	// snapshot or a 503 during an outage: caching those too keeps an
+	// outage from turning every page poll into a full rebuild attempt.
+	cacheMu     sync.Mutex
+	cacheStatus int
+	cacheBody   []byte
+	cacheAt     time.Time
+	// lastGood is the most recent successful overview and when it was built.
+	lastGood   *overviewResponse
+	lastGoodAt time.Time
 
 	// nodeMap maps a nodename (the id in page URLs) to its Prometheus
 	// instance label. Replaced on every overview build; filled lazily by
@@ -193,20 +199,39 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	now := s.now()
-	if s.cacheBody != nil && now.Sub(s.cacheAt) < s.cacheTTL {
-		writeJSON(w, s.cacheBody)
-		return
+	if s.cacheBody == nil || now.Sub(s.cacheAt) >= s.cacheTTL {
+		// Detached from the request: the result is shared with every other
+		// viewer via the cache, so one client disconnecting must not cancel it.
+		s.cacheStatus, s.cacheBody = s.overviewReply(context.WithoutCancel(r.Context()), now)
+		s.cacheAt = now
 	}
-	// Detached from the request: the result is shared with every other
-	// viewer via the cache, so one client disconnecting must not cancel it.
-	body, err := json.Marshal(s.buildOverview(context.WithoutCancel(r.Context())))
+	w.Header().Set(headerContentType, contentTypeJSON)
+	w.WriteHeader(s.cacheStatus)
+	_, _ = w.Write(s.cacheBody)
+}
+
+// overviewReply builds the overview reply. When Prometheus is unreachable
+// it serves the last good snapshot flagged stale, or 503 if there is none,
+// rather than an empty fleet that would look like every host vanished.
+func (s *Server) overviewReply(ctx context.Context, now time.Time) (int, []byte) {
+	resp, err := s.buildOverview(ctx)
+	if err == nil {
+		s.lastGood, s.lastGoodAt = &resp, now
+	} else {
+		s.logger.Warn("overview unavailable", "err", err, "have_snapshot", s.lastGood != nil)
+		if s.lastGood == nil {
+			return http.StatusServiceUnavailable, []byte(`{"error":"prometheus unavailable"}`)
+		}
+		resp = *s.lastGood
+		resp.Stale = true
+		resp.StaleSince = float64(s.lastGoodAt.UnixNano()) / 1e9
+	}
+	body, err := json.Marshal(resp)
 	if err != nil {
 		s.logger.Error("encode overview", "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return http.StatusInternalServerError, []byte(`{"error":"internal error"}`)
 	}
-	s.cacheBody, s.cacheAt = body, now
-	writeJSON(w, body)
+	return http.StatusOK, body
 }
 
 // ── numeric helpers ────────────────────────────────────────────────
