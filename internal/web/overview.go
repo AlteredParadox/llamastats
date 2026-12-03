@@ -201,34 +201,60 @@ func parseFleet(raw map[string][]prom.Sample) *fleet {
 	return f
 }
 
-// recoverOffline fills in uname and provider for offline nodes, which drop
-// out of the instant results, from their last known values in the past
-// 30 days.
-func (s *Server) recoverOffline(ctx context.Context, f *fleet) {
-	var needUname, needProvider []string
-	for inst, v := range f.up {
-		if v == 1 {
-			continue
-		}
-		if _, ok := f.uname[inst]; !ok {
-			needUname = append(needUname, inst)
-		}
-		if f.provider[inst] == "" {
-			needProvider = append(needProvider, inst)
+// lastOverTime queries a metric's last value per instance over 30 days.
+func (s *Server) lastOverTime(ctx context.Context, metric string, instances []string) (map[string][]prom.Sample, error) {
+	type res struct {
+		samples []prom.Sample
+		err     error
+	}
+	all := prom.Parallel(instances, func(inst string) res {
+		out, err := s.prom.Query(ctx, `last_over_time(`+metric+`{job="node",instance=`+prom.Quote(inst)+`}[30d])`)
+		return res{out, err}
+	})
+	out := make(map[string][]prom.Sample, len(all))
+	var firstErr error
+	for inst, r := range all {
+		out[inst] = r.samples
+		if r.err != nil && firstErr == nil {
+			firstErr = r.err
 		}
 	}
-	last := func(metric string) func(string) []prom.Sample {
-		return func(inst string) []prom.Sample {
-			return s.prom.Instant(ctx, `last_over_time(`+metric+`{job="node",instance=`+prom.Quote(inst)+`}[30d])`)
+	return out, firstErr
+}
+
+// recoverUname fills in uname for offline instances, whose node_uname_info
+// drops out of instant results, from the last value in the past 30 days.
+// It reports whether every recovery query succeeded.
+func (s *Server) recoverUname(ctx context.Context, up map[string]float64, uname map[string]unameInfo) error {
+	var need []string
+	for inst, v := range up {
+		if _, ok := uname[inst]; v != 1 && !ok {
+			need = append(need, inst)
 		}
 	}
-	for inst, res := range prom.Parallel(needUname, last("node_uname_info")) {
+	last, err := s.lastOverTime(ctx, "node_uname_info", need)
+	for inst, res := range last {
 		if len(res) > 0 {
 			m := res[0].Metric
-			f.uname[inst] = unameInfo{nodename: label(m, "nodename", inst), kernel: label(m, "release", "?")}
+			uname[inst] = unameInfo{nodename: label(m, "nodename", inst), kernel: label(m, "release", "?")}
 		}
 	}
-	for inst, res := range prom.Parallel(needProvider, last("up")) {
+	return err
+}
+
+// recoverOffline fills in uname and provider for offline nodes, which drop
+// out of the instant results, from their last known values in the past
+// 30 days. Failures leave the fields at their fallbacks.
+func (s *Server) recoverOffline(ctx context.Context, f *fleet) {
+	_ = s.recoverUname(ctx, f.up, f.uname)
+	var need []string
+	for inst, v := range f.up {
+		if v != 1 && f.provider[inst] == "" {
+			need = append(need, inst)
+		}
+	}
+	last, _ := s.lastOverTime(ctx, "up", need)
+	for inst, res := range last {
 		if len(res) > 0 {
 			f.provider[inst] = res[0].Metric["provider"]
 		}

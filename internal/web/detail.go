@@ -133,8 +133,15 @@ func (s *Server) resolveInstance(ctx context.Context, node string) (string, erro
 		return "", errPrometheusUnavailable
 	}
 	allUp := byInstance(raw["up"])
+	// Offline nodes drop out of the instant uname results; recover their
+	// last known nodename the way the overview does, so an open detail
+	// page keeps working through a node outage after its mapping expires.
+	allUname := parseUname(raw["uname"])
+	if err := s.recoverUname(ctx, allUp, allUname); err != nil {
+		return "", errPrometheusUnavailable
+	}
 	uname := map[string]unameInfo{}
-	for inst, info := range parseUname(raw["uname"]) {
+	for inst, info := range allUname {
 		if info.nodename == node {
 			uname[inst] = info
 		}

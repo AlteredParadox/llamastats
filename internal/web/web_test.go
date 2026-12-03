@@ -704,3 +704,28 @@ func TestOverviewCacheTTLStartsAfterRebuild(t *testing.T) {
 		t.Error("a slow rebuild was cached already expired")
 	}
 }
+
+// An offline node's uname drops out of instant queries. Once its mapping
+// expires, a detail-only viewer must still resolve it (via last_over_time),
+// as the overview does, rather than get a 404 mid-outage.
+func TestDetailOfflineNodeAfterMappingExpiry(t *testing.T) {
+	s, _, c := newTestServer(t)
+	h := s.Handler()
+	get(t, h, "/api/overview")
+	decode(t, get(t, h, "/api/detail/bravo/6h/0"))
+	c.add(3 * time.Minute)
+	decode(t, get(t, h, "/api/detail/bravo/6h/0"))
+	if inst, _ := s.lookupNode("bravo"); inst != "bravo:9100" {
+		t.Errorf("bravo -> %q", inst)
+	}
+
+	// Cold, too; and a failed recovery query is an outage, not "not found".
+	s2, _, _ := newTestServer(t)
+	decode(t, get(t, s2.Handler(), "/api/detail/bravo/6h/0"))
+
+	s3, f3, _ := newTestServer(t)
+	f3.failQuery(`last_over_time(node_uname_info{job="node",instance="bravo:9100"}[30d])`, true)
+	if code := get(t, s3.Handler(), "/api/detail/bravo/6h/0").Code; code != http.StatusServiceUnavailable {
+		t.Errorf("failed recovery = %d, want 503", code)
+	}
+}
