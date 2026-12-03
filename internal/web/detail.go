@@ -114,6 +114,29 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, body)
 }
 
+// matchNodename returns the instances (passing keep) whose nodename is node.
+func matchNodename(uname map[string]unameInfo, node string, keep func(inst string) bool) map[string]unameInfo {
+	out := map[string]unameInfo{}
+	for inst, info := range uname {
+		if info.nodename == node && keep(inst) {
+			out[inst] = info
+		}
+	}
+	return out
+}
+
+// instanceID handles a host without node_uname_info, which the overview
+// lists under its instance label: if node is such an instance (live, when
+// liveOnly), it is its own candidate.
+func instanceID(up map[string]float64, uname map[string]unameInfo, node string, liveOnly bool) map[string]unameInfo {
+	v, listed := up[node]
+	_, hasUname := uname[node]
+	if !listed || hasUname || (liveOnly && v != 1) {
+		return nil
+	}
+	return map[string]unameInfo{node: {nodename: node, kernel: "?"}}
+}
+
 // resolveInstance maps a nodename to its instance label, falling back to
 // uname + up lookups when the overview has not been built yet (cold start).
 // A host can carry several instance labels during a relabel, so the cold
@@ -133,23 +156,25 @@ func (s *Server) resolveInstance(ctx context.Context, node string) (string, erro
 		return "", errPrometheusUnavailable
 	}
 	allUp := byInstance(raw["up"])
-	// Offline nodes drop out of the instant uname results; recover their
-	// last known nodename the way the overview does, so an open detail
-	// page keeps working through a node outage after its mapping expires.
 	allUname := parseUname(raw["uname"])
-	if err := s.recoverUname(ctx, allUp, allUname); err != nil {
-		return "", errPrometheusUnavailable
+	// A live match always outranks an offline one, so settle that first:
+	// a healthy node's lookup must not depend on recovering the history of
+	// unrelated offline targets.
+	uname := matchNodename(allUname, node, func(inst string) bool { return allUp[inst] == 1 })
+	if len(uname) == 0 {
+		uname = instanceID(allUp, allUname, node, true)
 	}
-	uname := map[string]unameInfo{}
-	for inst, info := range allUname {
-		if info.nodename == node {
-			uname[inst] = info
+	if len(uname) == 0 {
+		// Offline nodes drop out of the instant uname results; recover their
+		// last known nodename the way the overview does, so an open detail
+		// page keeps working through a node outage after its mapping expires.
+		if err := s.recoverUname(ctx, allUp, allUname); err != nil {
+			return "", errPrometheusUnavailable
 		}
+		uname = matchNodename(allUname, node, func(string) bool { return true })
 	}
-	// A host without node_uname_info is listed by the overview under its
-	// instance label; accept that id here too.
-	if _, ok := allUp[node]; ok && len(uname) == 0 {
-		uname[node] = unameInfo{nodename: node, kernel: "?"}
+	if len(uname) == 0 {
+		uname = instanceID(allUp, allUname, node, false)
 	}
 	if len(uname) == 0 {
 		return "", errNodeNotFound

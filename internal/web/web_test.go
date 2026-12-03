@@ -729,3 +729,27 @@ func TestDetailOfflineNodeAfterMappingExpiry(t *testing.T) {
 		t.Errorf("failed recovery = %d, want 503", code)
 	}
 }
+
+// A live node resolves without touching offline-history recovery, so a
+// failing history query for an unrelated offline target can't take a
+// healthy node's detail link down; the offline node itself gets a 503.
+func TestDetailLiveNodeIgnoresOfflineRecoveryFailure(t *testing.T) {
+	s, f, _ := newTestServer(t)
+	h := s.Handler()
+	f.failQuery(`last_over_time(node_uname_info{job="node",instance="bravo:9100"}[30d])`, true)
+	decode(t, get(t, h, "/api/detail/alpha/6h/0"))
+	decode(t, get(t, h, "/api/detail/delta/6h/0"))
+	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
+		t.Errorf("delta -> %q", inst)
+	}
+	f.mu.Lock()
+	for _, q := range f.queries {
+		if strings.HasPrefix(q, "last_over_time") {
+			t.Errorf("live lookups ran offline recovery: %s", q)
+		}
+	}
+	f.mu.Unlock()
+	if code := get(t, h, "/api/detail/bravo/6h/0").Code; code != http.StatusServiceUnavailable {
+		t.Errorf("offline node with failing recovery = %d, want 503", code)
+	}
+}
