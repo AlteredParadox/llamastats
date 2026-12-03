@@ -208,8 +208,14 @@ func (s *Server) buildDetail(ctx context.Context, node, period string, back int)
 		defer close(done)
 		ranges = s.prom.RangeAll(ctx, rangeQueries, start, end, step)
 	}()
-	info, _ := s.prom.InstantAll(ctx, infoQueries)
+	info, failed := s.prom.InstantAll(ctx, infoQueries)
 	<-done
+	// up is the liveness answer the page shows. If it failed, Prometheus
+	// is unreachable: say so (503) rather than render the node offline with
+	// empty charts. A successful up=0 is a real offline node and stays 200.
+	if failed["up"] != nil {
+		return nil, errPrometheusUnavailable
+	}
 
 	data, stats := shapeSeries(ranges)
 	return &detailResponse{

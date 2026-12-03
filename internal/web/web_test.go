@@ -47,6 +47,7 @@ type fakeProm struct {
 	fail     atomic.Bool // answer every query with HTTP 500
 	failMu   sync.Mutex
 	failOnly map[string]bool // answer these exact queries with HTTP 500
+	onQuery  func()          // if set, called before answering each query
 	mu       sync.Mutex
 	queries  []string
 }
@@ -109,8 +110,11 @@ func (f *fakeProm) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests.Add(1)
 	q := r.URL.Query().Get("query")
 	f.failMu.Lock()
-	failQ := f.failOnly[q]
+	failQ, hook := f.failOnly[q], f.onQuery
 	f.failMu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if f.fail.Load() || failQ {
 		http.Error(w, "down", http.StatusInternalServerError)
 		return
@@ -646,5 +650,57 @@ func TestDedupePrefersNewestScrape(t *testing.T) {
 	uname := map[string]unameInfo{"a:1": {nodename: "h"}, "b:1": {nodename: "h"}, "c:1": {nodename: "h"}}
 	if got := dedupeByNodename(up, ts, uname); len(got) != 1 || got[0] != "b:1" {
 		t.Errorf("dedupe = %v, want [b:1]", got)
+	}
+}
+
+// A detail view of a node already in the lookup cache must still report a
+// Prometheus outage (503), not render the node offline with empty charts.
+func TestDetailWarmOutage(t *testing.T) {
+	s, f, _ := newTestServer(t)
+	h := s.Handler()
+	get(t, h, "/api/overview") // primes the node map
+	decode(t, get(t, h, "/api/detail/alpha/6h/0"))
+	f.fail.Store(true)
+	if code := get(t, h, "/api/detail/alpha/6h/0").Code; code != http.StatusServiceUnavailable {
+		t.Errorf("warm detail during outage = %d, want 503", code)
+	}
+}
+
+// A cached mapping is trusted for nodeMapTTL; after that a detail request
+// re-resolves on its own, so a detail-only viewer follows a relabel.
+func TestNodeMapExpires(t *testing.T) {
+	s, _, c := newTestServer(t)
+	h := s.Handler()
+	s.rememberNode("delta", "10.0.0.4:9100") // the old, pre-relabel target
+	decode(t, get(t, h, "/api/detail/delta/6h/0"))
+	if inst, _ := s.lookupNode("delta"); inst != "10.0.0.4:9100" {
+		t.Fatalf("fresh mapping not used: %q", inst)
+	}
+	c.add(nodeMapTTL)
+	if _, ok := s.lookupNode("delta"); ok {
+		t.Fatal("mapping still trusted after nodeMapTTL")
+	}
+	decode(t, get(t, h, "/api/detail/delta/6h/0"))
+	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
+		t.Errorf("after expiry delta -> %q, want the live instance", inst)
+	}
+}
+
+// A rebuild slower than the cache TTL must still be reused: the TTL starts
+// when the rebuild finishes, not when the request that triggered it came in.
+func TestOverviewCacheTTLStartsAfterRebuild(t *testing.T) {
+	s, f, c := newTestServer(t)
+	h := s.Handler()
+	f.failMu.Lock()
+	f.onQuery = func() { c.add(time.Second) } // ~25 queries: rebuild > TTL
+	f.failMu.Unlock()
+	get(t, h, "/api/overview")
+	f.failMu.Lock()
+	f.onQuery = nil
+	f.failMu.Unlock()
+	n := f.requests.Load()
+	get(t, h, "/api/overview")
+	if f.requests.Load() != n {
+		t.Error("a slow rebuild was cached already expired")
 	}
 }

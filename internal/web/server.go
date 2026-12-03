@@ -45,6 +45,12 @@ const (
 	// defaultCacheTTL is how long a built overview is reused. The overview
 	// fans out ~20 queries across the whole fleet, and the page polls it.
 	defaultCacheTTL = 15 * time.Second
+
+	// nodeMapTTL bounds how long a nodename -> instance mapping is trusted
+	// without an overview rebuild. Detail pages never rebuild the overview,
+	// so without expiry a detail-only viewer would follow a relabelled host's
+	// old instance forever.
+	nodeMapTTL = 2 * time.Minute
 )
 
 // Deps are the server's collaborators, injected by main (and by tests).
@@ -95,7 +101,7 @@ type Server struct {
 	// instance label. Replaced on every overview build; filled lazily by
 	// the detail API on a cold start.
 	nodeMu  sync.RWMutex
-	nodeMap map[string]string
+	nodeMap map[string]nodeEntry
 }
 
 // New builds a Server from its dependencies.
@@ -108,7 +114,7 @@ func New(d Deps) *Server {
 		thirdParty: d.ThirdPartyLicenses,
 		now:        d.Now,
 		cacheTTL:   d.CacheTTL,
-		nodeMap:    map[string]string{},
+		nodeMap:    map[string]nodeEntry{},
 	}
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
@@ -175,24 +181,39 @@ func writeJSON(w http.ResponseWriter, body []byte) {
 	_, _ = w.Write(body)
 }
 
-// lookupNode returns the instance for a nodename, if known.
+// nodeEntry is a resolved instance and when it was resolved.
+type nodeEntry struct {
+	inst string
+	at   time.Time
+}
+
+// lookupNode returns the instance for a nodename if it was resolved within
+// nodeMapTTL.
 func (s *Server) lookupNode(node string) (string, bool) {
 	s.nodeMu.RLock()
 	defer s.nodeMu.RUnlock()
-	inst, ok := s.nodeMap[node]
-	return inst, ok
+	e, ok := s.nodeMap[node]
+	if !ok || s.now().Sub(e.at) >= nodeMapTTL {
+		return "", false
+	}
+	return e.inst, true
 }
 
 func (s *Server) rememberNode(node, inst string) {
 	s.nodeMu.Lock()
 	defer s.nodeMu.Unlock()
-	s.nodeMap[node] = inst
+	s.nodeMap[node] = nodeEntry{inst: inst, at: s.now()}
 }
 
 func (s *Server) replaceNodeMap(m map[string]string) {
+	now := s.now()
+	fresh := make(map[string]nodeEntry, len(m))
+	for node, inst := range m {
+		fresh[node] = nodeEntry{inst: inst, at: now}
+	}
 	s.nodeMu.Lock()
 	defer s.nodeMu.Unlock()
-	s.nodeMap = m
+	s.nodeMap = fresh
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -203,7 +224,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		// Detached from the request: the result is shared with every other
 		// viewer via the cache, so one client disconnecting must not cancel it.
 		s.cacheStatus, s.cacheBody = s.overviewReply(context.WithoutCancel(r.Context()), now)
-		s.cacheAt = now
+		// The TTL runs from when the rebuild finished: a rebuild slower than
+		// the TTL would otherwise be cached already expired, and every
+		// request queued on cacheMu would rebuild again.
+		s.cacheAt = s.now()
 	}
 	w.Header().Set(headerContentType, contentTypeJSON)
 	w.WriteHeader(s.cacheStatus)
