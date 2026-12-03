@@ -243,7 +243,7 @@ let refreshTimer = null;
 // Formatting helpers
 function fmtPct(v) { return v != null ? v.toFixed(1) + "%" : "-"; }
 function fmtKernel(v) { return v ? v.replace(/-cloud-amd64$/, "").replace(/-amd64$/, "") : "-"; }
-function fmtCpu(v) { return v ? v.replace(/\(R\)/g, "").replace(/\(TM\)/g, "").replace(/ CPU/g, "").replace(/ Processor/g, "").trim() : "-"; }
+function fmtCpu(v) { return v ? v.replaceAll("(R)", "").replaceAll("(TM)", "").replaceAll(" CPU", "").replaceAll(" Processor", "").trim() : "-"; }
 
 function fmtAgo(v) {
     if (v == null || v === 0) return "-";
@@ -338,8 +338,133 @@ function buildHeader() {
 function updateSortArrows() {
     COLUMNS.forEach(col => {
         const el = document.getElementById("sort-" + col.key);
-        if (el) el.textContent = sortCol === col.key ? (sortAsc ? " ▲" : " ▼") : "";
+        if (!el) return;
+        let arrow = "";
+        if (sortCol === col.key) arrow = sortAsc ? " ▲" : " ▼";
+        el.textContent = arrow;
     });
+}
+
+function filterMonitors() {
+    if (!filterText) return monitors;
+    const f = filterText.toLowerCase();
+    return monitors.filter(m =>
+        m.name.toLowerCase().includes(f) ||
+        (m.provider || "").toLowerCase().includes(f) ||
+        (m.kernel || "").toLowerCase().includes(f)
+    );
+}
+
+// sortValue normalizes a column value for sorting: strings compare
+// case-insensitively and missing values sort last in either direction.
+function sortValue(m) {
+    const v = m[sortCol];
+    if (typeof v === "string") return v.toLowerCase();
+    if (v == null) return sortAsc ? Infinity : -Infinity;
+    return v;
+}
+
+function compareMonitors(a, b) {
+    const va = sortValue(a), vb = sortValue(b);
+    if (va < vb) return sortAsc ? -1 : 1;
+    if (va > vb) return sortAsc ? 1 : -1;
+    return 0;
+}
+
+// Name column: status dot plus a detail link for online nodes.
+function nameCell(m) {
+    const td = document.createElement("td");
+    const dot = document.createElement("span");
+    dot.className = "status-dot " + (m.online ? "online" : "offline");
+    td.appendChild(dot);
+    const label = document.createElement(m.online ? "a" : "span");
+    if (m.online) {
+        label.className = "node-link";
+        label.href = "/monitor/" + encodeURIComponent(m.id);
+    }
+    label.textContent = m.name;
+    td.appendChild(label);
+    return td;
+}
+
+// Offline rows show the provider, then one cell spanning the remaining
+// columns with the live "offline since" counter.
+function appendOfflineCells(tr, m) {
+    const provider = document.createElement("td");
+    provider.textContent = m.provider || "-";
+    provider.style.textAlign = "left";
+    tr.appendChild(provider);
+
+    const since = document.createElement("td");
+    since.colSpan = COLUMNS.length - 2;
+    since.className = "offline-text";
+    since.style.textAlign = "left";
+    since.textContent = fmtOfflineSince(m.offline_since);
+    if (m.offline_since) since.dataset.offlineSince = m.offline_since;
+    tr.appendChild(since);
+}
+
+function valueCell(m, col) {
+    const td = document.createElement("td");
+    const val = m[col.key];
+    td.textContent = col.fmt ? col.fmt(val) : (val ?? "-");
+    if (col.key === "last_scrape" && val) td.dataset.scrapeTs = val;
+    if (col.color) {
+        const c = col.color(val);
+        if (c) td.className = c;
+    }
+    return td;
+}
+
+function monitorRow(m) {
+    const tr = document.createElement("tr");
+    tr.appendChild(nameCell(m));
+    if (m.online) {
+        COLUMNS.slice(1).forEach(col => tr.appendChild(valueCell(m, col)));
+    } else {
+        tr.className = "offline";
+        appendOfflineCells(tr, m);
+    }
+    return tr;
+}
+
+const TEXT_COLUMNS = new Set(["provider", "kernel", "vm_vendor", "cpu_model", "last_scrape"]);
+const BYTE_COLUMNS = new Set(["ram_total", "disk_total", "swap_total"]);
+const SPEED_COLUMNS = new Set(["net_rx", "net_tx", "disk_read", "disk_write"]);
+
+// totalCell fills one cell of the totals/averages row.
+function totalCell(col, nodes) {
+    const td = document.createElement("td");
+    const sum = key => nodes.reduce((s, m) => s + (m[key] || 0), 0);
+    const key = col.key;
+    if (TEXT_COLUMNS.has(key)) {
+        td.textContent = "";
+    } else if (key === "cores") {
+        td.textContent = sum(key);
+    } else if (key.endsWith("_pct")) {
+        const avg = sum(key) / nodes.length;
+        td.textContent = avg.toFixed(1) + "%";
+        const c = col.color ? col.color(avg) : "";
+        if (c) td.className = c;
+    } else if (BYTE_COLUMNS.has(key)) {
+        td.textContent = fmtBytes(sum(key));
+    } else if (SPEED_COLUMNS.has(key)) {
+        td.textContent = fmtSpeed(sum(key));
+    } else if (key === "uptime") {
+        td.textContent = fmtUptime(sum(key) / nodes.length);
+    }
+    return td;
+}
+
+function totalsRow(nodes) {
+    const tr = document.createElement("tr");
+    tr.className = "totals";
+    const first = document.createElement("td");
+    first.textContent = "Totals / Averages (" + nodes.length + ")";
+    first.style.fontWeight = "600";
+    tr.appendChild(first);
+    COLUMNS.slice(1).forEach(col => tr.appendChild(totalCell(col, nodes)));
+    return tr;
 }
 
 // Sort & render
@@ -348,116 +473,11 @@ function renderTable() {
     tbody.innerHTML = "";
     updateSortArrows();
 
-    let filtered = monitors;
-    if (filterText) {
-        const f = filterText.toLowerCase();
-        filtered = monitors.filter(m =>
-            m.name.toLowerCase().includes(f) ||
-            (m.provider || "").toLowerCase().includes(f) ||
-            (m.kernel || "").toLowerCase().includes(f)
-        );
-    }
+    const filtered = filterMonitors();
+    [...filtered].sort(compareMonitors).forEach(m => tbody.appendChild(monitorRow(m)));
 
-    // Sort: online first, then by column
-    const sorted = [...filtered].sort((a, b) => {
-        let va = a[sortCol], vb = b[sortCol];
-        if (typeof va === "string") va = va.toLowerCase();
-        if (typeof vb === "string") vb = vb.toLowerCase();
-        if (va == null) va = sortAsc ? Infinity : -Infinity;
-        if (vb == null) vb = sortAsc ? Infinity : -Infinity;
-        if (va < vb) return sortAsc ? -1 : 1;
-        if (va > vb) return sortAsc ? 1 : -1;
-        return 0;
-    });
-
-    sorted.forEach(m => {
-        const tr = document.createElement("tr");
-        if (!m.online) tr.className = "offline";
-
-        COLUMNS.forEach((col, i) => {
-            const td = document.createElement("td");
-
-            if (i === 0) {
-                // Name column with status dot and link
-                const dot = document.createElement("span");
-                dot.className = "status-dot " + (m.online ? "online" : "offline");
-                td.appendChild(dot);
-
-                if (m.online) {
-                    const a = document.createElement("a");
-                    a.className = "node-link";
-                    a.href = "/monitor/" + encodeURIComponent(m.id);
-                    a.textContent = m.name;
-                    td.appendChild(a);
-                } else {
-                    const span = document.createElement("span");
-                    span.textContent = m.name;
-                    td.appendChild(span);
-                    // Add offline notice spanning remaining cols
-                }
-            } else if (!m.online && i === 1) {
-                // Show provider for offline rows
-                td.textContent = m.provider || "-";
-                td.style.textAlign = "left";
-            } else if (!m.online && i === 2) {
-                td.colSpan = COLUMNS.length - 2;
-                td.className = "offline-text";
-                td.style.textAlign = "left";
-                td.textContent = fmtOfflineSince(m.offline_since);
-                if (m.offline_since) td.setAttribute("data-offline-since", m.offline_since);
-                tr.appendChild(td);
-                return; // Skip remaining columns for offline rows
-            } else if (!m.online) {
-                return; // Already handled by colspan
-            } else {
-                const val = m[col.key];
-                const text = col.fmt ? col.fmt(val) : (val != null ? val : "-");
-                td.textContent = text;
-                if (col.key === "last_scrape" && val) {
-                    td.setAttribute("data-scrape-ts", val);
-                }
-                if (col.color) {
-                    const c = col.color(val);
-                    if (c) td.className = c;
-                }
-            }
-            tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
-    });
-
-    // Totals/averages row
     const onlineNodes = filtered.filter(m => m.online);
-    if (onlineNodes.length >= 2) {
-        const tr = document.createElement("tr");
-        tr.className = "totals";
-        COLUMNS.forEach((col, i) => {
-            const td = document.createElement("td");
-            if (i === 0) {
-                td.textContent = "Totals / Averages (" + onlineNodes.length + ")";
-                td.style.fontWeight = "600";
-            } else if (col.key === "provider" || col.key === "kernel" || col.key === "vm_vendor" || col.key === "cpu_model" || col.key === "last_scrape") {
-                td.textContent = "";
-            } else if (col.key === "cores") {
-                td.textContent = onlineNodes.reduce((s, m) => s + (m.cores || 0), 0);
-            } else if (col.key.endsWith("_pct")) {
-                const avg = onlineNodes.reduce((s, m) => s + (m[col.key] || 0), 0) / onlineNodes.length;
-                td.textContent = avg.toFixed(1) + "%";
-                if (col.color) { const c = col.color(avg); if (c) td.className = c; }
-            } else if (col.key === "ram_total" || col.key === "disk_total" || col.key === "swap_total") {
-                td.textContent = fmtBytes(onlineNodes.reduce((s, m) => s + (m[col.key] || 0), 0));
-            } else if (col.key === "net_rx" || col.key === "net_tx" || col.key === "disk_read" || col.key === "disk_write") {
-                td.textContent = fmtSpeed(onlineNodes.reduce((s, m) => s + (m[col.key] || 0), 0));
-            } else if (col.key === "uptime") {
-                const avg = onlineNodes.reduce((s, m) => s + (m.uptime || 0), 0) / onlineNodes.length;
-                td.textContent = fmtUptime(avg);
-            } else {
-                td.textContent = "";
-            }
-            tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
-    }
+    if (onlineNodes.length >= 2) tbody.appendChild(totalsRow(onlineNodes));
 }
 
 // Fetch data
@@ -507,10 +527,10 @@ refreshTimer = setInterval(fetchData, 20000);
 setInterval(() => {
     document.getElementById("clock").textContent = new Date().toLocaleTimeString();
     document.querySelectorAll("td[data-scrape-ts]").forEach(td => {
-        td.textContent = fmtAgo(parseFloat(td.getAttribute("data-scrape-ts")));
+        td.textContent = fmtAgo(Number.parseFloat(td.dataset.scrapeTs));
     });
     document.querySelectorAll("td[data-offline-since]").forEach(td => {
-        td.textContent = fmtOfflineSince(parseFloat(td.getAttribute("data-offline-since")));
+        td.textContent = fmtOfflineSince(Number.parseFloat(td.dataset.offlineSince));
     });
 }, 1000);
 </script>
