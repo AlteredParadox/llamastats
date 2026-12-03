@@ -403,7 +403,7 @@ function buildInfoCards(info) {
     grid.innerHTML = "";
     const cards = [
         {label: "Provider", value: info.provider || "-"},
-        {label: "CPU", value: info.cpu_model ? info.cpu_model.replace(/\(R\)/g, "").replace(/\(TM\)/g, "").replace(/ CPU/g, "").replace(/ Processor/g, "").trim() : "-"},
+        {label: "CPU", value: info.cpu_model ? info.cpu_model.replaceAll("(R)", "").replaceAll("(TM)", "").replaceAll(" CPU", "").replaceAll(" Processor", "").trim() : "-"},
         {label: "Kernel", value: (info.kernel || "-").replace(/-cloud-amd64$/, "")},
         {label: "Cores", value: info.cores || "-"},
         {label: "Uptime", value: fmtUptime(info.uptime)},
