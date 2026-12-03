@@ -19,6 +19,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -47,8 +48,14 @@ var periodConfig = map[string]struct{ seconds, step int }{
 // stats arrays; the page indexes into rows by position.
 var metricOrder = []string{"cpu", "iowait", "steal", "ram", "swap", "disk", "net_rx", "net_tx", "disk_read", "disk_write"}
 
+// errNodeNotFound means no target carries the requested nodename.
+var errNodeNotFound = errors.New("node not found")
+
 var (
-	nodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	// nodeIDRe admits nodenames and, for hosts without node_uname_info,
+	// the instance label the overview falls back to ("10.0.0.1:9100",
+	// "[2001:db8::1]:9100"). Values are quoted before reaching PromQL.
+	nodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._:\[\]-]+$`)
 	backRe   = regexp.MustCompile(`^[0-9]+$`)
 )
 
@@ -89,9 +96,13 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	resp := s.buildDetail(r.Context(), node, period, back)
-	if resp == nil {
+	resp, err := s.buildDetail(r.Context(), node, period, back)
+	switch {
+	case errors.Is(err, errNodeNotFound):
 		http.NotFound(w, r)
+		return
+	case err != nil:
+		http.Error(w, "prometheus unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	body, err := json.Marshal(resp)
@@ -107,41 +118,48 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 // uname + up lookups when the overview has not been built yet (cold start).
 // A host can carry several instance labels during a relabel, so the cold
 // path applies the same preference as the overview: online, then the most
-// recent scrape.
-func (s *Server) resolveInstance(ctx context.Context, node string) (string, bool) {
+// recent scrape. If any lookup fails the live target can't be determined,
+// so nothing is cached and the error is retryable.
+func (s *Server) resolveInstance(ctx context.Context, node string) (string, error) {
 	if inst, ok := s.lookupNode(node); ok {
-		return inst, true
+		return inst, nil
 	}
-	raw, _ := s.prom.InstantAll(ctx, map[string]string{
+	raw, failed := s.prom.InstantAll(ctx, map[string]string{
 		"uname": `node_uname_info{job="node"}`,
 		"up":    `up{job="node"}`,
+		"up_ts": upTimestampQuery,
 	})
+	if len(failed) > 0 {
+		return "", errPrometheusUnavailable
+	}
+	allUp := byInstance(raw["up"])
 	uname := map[string]unameInfo{}
 	for inst, info := range parseUname(raw["uname"]) {
 		if info.nodename == node {
 			uname[inst] = info
 		}
 	}
+	// A host without node_uname_info is listed by the overview under its
+	// instance label; accept that id here too.
+	if _, ok := allUp[node]; ok && len(uname) == 0 {
+		uname[node] = unameInfo{nodename: node, kernel: "?"}
+	}
 	if len(uname) == 0 {
-		return "", false
+		return "", errNodeNotFound
 	}
-	allUp := byInstance(raw["up"])
-	up, scrapeTS := map[string]float64{}, map[string]float64{}
-	for _, r := range raw["up"] {
-		scrapeTS[r.Metric["instance"]] = r.Time
-	}
+	up := map[string]float64{}
 	for inst := range uname {
 		up[inst] = allUp[inst] // absent from up: counts as offline
 	}
-	inst := dedupeByNodename(up, scrapeTS, uname)[0]
+	inst := dedupeByNodename(up, scrapeTimes(raw["up"], raw["up_ts"]), uname)[0]
 	s.rememberNode(node, inst)
-	return inst, true
+	return inst, nil
 }
 
-func (s *Server) buildDetail(ctx context.Context, node, period string, back int) *detailResponse {
-	inst, ok := s.resolveInstance(ctx, node)
-	if !ok {
-		return nil
+func (s *Server) buildDetail(ctx context.Context, node, period string, back int) (*detailResponse, error) {
+	inst, err := s.resolveInstance(ctx, node)
+	if err != nil {
+		return nil, err
 	}
 	cfg := periodConfig[period]
 	step, duration := cfg.step, float64(cfg.seconds)
@@ -201,7 +219,7 @@ func (s *Server) buildDetail(ctx context.Context, node, period string, back int)
 		MetricOrder: metricOrder,
 		Period:      period,
 		Back:        back,
-	}
+	}, nil
 }
 
 // shapeSeries joins the per-metric range results into one row per

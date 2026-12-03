@@ -624,8 +624,11 @@ function updateCharts(data, metricOrder) {
 let fetchGen = 0;
 let fetchAbort = null;
 
+// Auto-refresh is a single timeout armed after the latest request settles
+// (not an interval), so a slow read is never aborted by the next tick.
 async function fetchData() {
     const gen = ++fetchGen;
+    clearTimeout(refreshTimer);
     if (fetchAbort) fetchAbort.abort();
     const ctrl = new AbortController();
     fetchAbort = ctrl;
@@ -649,15 +652,16 @@ async function fetchData() {
         buildPeriodBar();
         updateCharts(result.data, result.metric_order);
 
-        // Auto-refresh only when viewing latest
-        clearInterval(refreshTimer);
-        if (state.back === 0) {
-            refreshTimer = setInterval(fetchData, 30000);
-        }
     } catch (e) {
         if (gen !== fetchGen || e.name === "AbortError") return;
         document.getElementById("loading").textContent = "Error: " + e.message;
         document.getElementById("loading").style.display = "block";
+    } finally {
+        // Only the latest view schedules the next refresh, and only when
+        // showing the current window (history doesn't change).
+        if (gen === fetchGen && state.back === 0) {
+            refreshTimer = setTimeout(fetchData, 30000);
+        }
     }
 }
 

@@ -34,6 +34,7 @@ const (
 
 var overviewQueries = map[string]string{
 	"up":         `up{job="node"}`,
+	"up_ts":      upTimestampQuery,
 	"uname":      `node_uname_info{job="node"}`,
 	"dmi":        `node_dmi_info{job="node"}`,
 	"cpu_info":   `node_cpu_info{job="node"}`,
@@ -52,6 +53,26 @@ var overviewQueries = map[string]string{
 	"disk_read":  `sum by (instance) (rate(node_disk_read_bytes_total{job="node"}[2m]))`,
 	"disk_write": `sum by (instance) (rate(node_disk_written_bytes_total{job="node"}[2m]))`,
 	"uptime":     `node_time_seconds{job="node"} - node_boot_time_seconds{job="node"}`,
+}
+
+// upTimestampQuery yields each target's latest scrape time. An instant
+// query's own sample time is the evaluation time, the same for every
+// series, so it can tell neither freshness nor which duplicate is newer.
+const upTimestampQuery = `timestamp(up{job="node"})`
+
+// scrapeTimes maps instance -> latest scrape time, from timestamp(up). When
+// that query failed it falls back to the evaluation time of the up samples.
+func scrapeTimes(up, upTS []prom.Sample) map[string]float64 {
+	out := map[string]float64{}
+	for _, r := range up {
+		out[r.Metric["instance"]] = r.Time
+	}
+	for inst, ts := range byInstance(upTS) {
+		if finite(ts) {
+			out[inst] = ts
+		}
+	}
+	return out
 }
 
 // offlineTiers is the lookback used to find when an offline node was last
@@ -164,7 +185,7 @@ func labelByInstance(samples []prom.Sample, key string, firstWins bool) map[stri
 func parseFleet(raw map[string][]prom.Sample) *fleet {
 	f := &fleet{
 		up:       byInstance(raw["up"]),
-		scrapeTS: map[string]float64{},
+		scrapeTS: scrapeTimes(raw["up"], raw["up_ts"]),
 		provider: map[string]string{},
 		uname:    parseUname(raw["uname"]),
 		dmi:      labelByInstance(raw["dmi"], "system_vendor", false),
@@ -172,9 +193,7 @@ func parseFleet(raw map[string][]prom.Sample) *fleet {
 		num:      map[string]map[string]float64{},
 	}
 	for _, r := range raw["up"] {
-		inst := r.Metric["instance"]
-		f.scrapeTS[inst] = r.Time
-		f.provider[inst] = r.Metric["provider"]
+		f.provider[r.Metric["instance"]] = r.Metric["provider"]
 	}
 	for _, k := range numericKeys {
 		f.num[k] = byInstance(raw[k])

@@ -45,6 +45,8 @@ type fakeProm struct {
 	srv      *httptest.Server
 	requests atomic.Int64
 	fail     atomic.Bool // answer every query with HTTP 500
+	failMu   sync.Mutex
+	failOnly map[string]bool // answer these exact queries with HTTP 500
 	mu       sync.Mutex
 	queries  []string
 }
@@ -57,6 +59,16 @@ func newFakeProm(t *testing.T) *fakeProm {
 }
 
 func (f *fakeProm) client() *prom.Client { return prom.New(f.srv.URL, nil) }
+
+// failQuery makes one exact query fail (or succeed again).
+func (f *fakeProm) failQuery(q string, fail bool) {
+	f.failMu.Lock()
+	defer f.failMu.Unlock()
+	if f.failOnly == nil {
+		f.failOnly = map[string]bool{}
+	}
+	f.failOnly[q] = fail
+}
 
 type m = map[string]string
 
@@ -95,11 +107,14 @@ func matrix(metric m, points ...[2]any) any {
 
 func (f *fakeProm) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests.Add(1)
-	if f.fail.Load() {
+	q := r.URL.Query().Get("query")
+	f.failMu.Lock()
+	failQ := f.failOnly[q]
+	f.failMu.Unlock()
+	if f.fail.Load() || failQ {
 		http.Error(w, "down", http.StatusInternalServerError)
 		return
 	}
-	q := r.URL.Query().Get("query")
 	f.mu.Lock()
 	f.queries = append(f.queries, q)
 	f.mu.Unlock()
@@ -127,6 +142,12 @@ func (f *fakeProm) answer(path, q string) any {
 		return vector(sample{lbl("bravo:9100", "provider", "hetzner"), "0"})
 	case pre("last_over_time"):
 		return vector()
+	case q == `timestamp(up{job="node"})`:
+		return vector(
+			sample{lbl("alpha:9100"), "1796299990"},
+			sample{lbl("delta.example:9100"), "1796299995"},
+			sample{lbl("10.0.0.4:9100"), "1796200000"},
+		)
 	case q == `up{job="node"}`:
 		return vector(
 			sample{lbl("alpha:9100", "provider", "ovh"), "1"},
@@ -232,7 +253,8 @@ func TestOverview(t *testing.T) {
 	alpha := byID["alpha"]
 	want := map[string]any{
 		"online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
-		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35, "last_scrape": fakeTime,
+		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35,
+		"last_scrape": 1796299990.0, // timestamp(up), not the evaluation time
 	}
 	for k, v := range want {
 		if alpha[k] != v {
@@ -433,6 +455,7 @@ func TestDetailStatus(t *testing.T) {
 	h := s.Handler()
 	cases := map[string]int{
 		"/api/detail/bad%20id/6h/0":                 http.StatusBadRequest,
+		"/api/detail/a%3Cb/6h/0":                    http.StatusBadRequest,
 		"/api/detail/alpha/9h/0":                    http.StatusBadRequest,
 		"/api/detail/alpha/6h/-1":                   http.StatusNotFound,
 		"/api/detail/alpha/6h/x":                    http.StatusNotFound,
@@ -455,8 +478,8 @@ func TestPrometheusDown(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get(headerContentType) != contentTypeJSON {
 		t.Errorf("overview with prometheus down = %d %q", rec.Code, rec.Body.String())
 	}
-	if code := get(t, s.Handler(), "/api/detail/alpha/6h/0").Code; code != http.StatusNotFound {
-		t.Errorf("detail with prometheus down = %d, want 404", code)
+	if code := get(t, s.Handler(), "/api/detail/alpha/6h/0").Code; code != http.StatusServiceUnavailable {
+		t.Errorf("detail with prometheus down = %d, want 503", code)
 	}
 }
 
@@ -577,5 +600,51 @@ func TestPagesNeverAssignMarkup(t *testing.T) {
 		if loc := banned.FindString(page); loc != "" {
 			t.Errorf("%s: uses %s", name, loc)
 		}
+	}
+}
+
+// If the liveness lookup fails on a cold start, the target can't be chosen:
+// reply 503 and cache nothing, so the next request (with up back) resolves
+// correctly without needing an overview build in between.
+func TestDetailColdStartUpFailureIsRetryable(t *testing.T) {
+	s, f, _ := newTestServer(t)
+	h := s.Handler()
+	f.failQuery(`up{job="node"}`, true)
+	if code := get(t, h, "/api/detail/delta/6h/0").Code; code != http.StatusServiceUnavailable {
+		t.Errorf("status with up failing = %d, want 503", code)
+	}
+	if inst, ok := s.lookupNode("delta"); ok {
+		t.Fatalf("cached %q from an incomplete lookup", inst)
+	}
+	f.failQuery(`up{job="node"}`, false)
+	decode(t, get(t, h, "/api/detail/delta/6h/0"))
+	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
+		t.Errorf("after recovery delta -> %q", inst)
+	}
+}
+
+// The overview lists a host without node_uname_info under its instance
+// label; that id must work in the detail API, warm or cold.
+func TestDetailAcceptsInstanceIDs(t *testing.T) {
+	for _, path := range []string{"/api/detail/charlie:9100/6h/0", "/api/detail/charlie%3A9100/6h/0"} {
+		s, _, _ := newTestServer(t) // cold
+		decode(t, get(t, s.Handler(), path))
+		if inst, _ := s.lookupNode("charlie:9100"); inst != "charlie:9100" {
+			t.Errorf("%s cold: resolved to %q", path, inst)
+		}
+		s2, _, _ := newTestServer(t) // warm, via the overview's node map
+		h := s2.Handler()
+		get(t, h, "/api/overview")
+		decode(t, get(t, h, path))
+	}
+}
+
+// Between two online instances of one host, the most recent scrape wins.
+func TestDedupePrefersNewestScrape(t *testing.T) {
+	up := map[string]float64{"a:1": 1, "b:1": 1, "c:1": 0}
+	ts := map[string]float64{"a:1": 100, "b:1": 200, "c:1": 300}
+	uname := map[string]unameInfo{"a:1": {nodename: "h"}, "b:1": {nodename: "h"}, "c:1": {nodename: "h"}}
+	if got := dedupeByNodename(up, ts, uname); len(got) != 1 || got[0] != "b:1" {
+		t.Errorf("dedupe = %v, want [b:1]", got)
 	}
 }
