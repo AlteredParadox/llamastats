@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<!--
+llamastats — a Prometheus node-exporter dashboard.
+Copyright (C) 2026 AlteredParadox
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+The layout, look and stylesheet of this page are adapted from ltstats
+(https://github.com/lukastautz/ltstats), Copyright 2025 Lukas Tautz,
+licensed under the GNU General Public License version 3. That work is
+combined here under section 13 of the GNU GPL v3; its license text is
+reproduced in THIRD_PARTY_LICENSES.md (served at /third-party-licenses).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infrastructure Monitor</title>
+<style>
+:root {
+    --bg: #ebebeb;
+    --card-bg: #fff;
+    --text: #333;
+    --text-muted: #666;
+    --header-bg: #233443;
+    --header-text: #fff;
+    --border: #ddd;
+    --hover-bg: #f5f5f5;
+    --stripe-bg: #f7f7f7;
+    --offline-bg: rgba(244, 67, 54, 0.1);
+    --totals-bg: #f0f0f0;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #121212;
+        --card-bg: #1e1e1e;
+        --text: #e0e0e0;
+        --text-muted: #999;
+        --header-bg: #233443;
+        --header-text: #fff;
+        --border: #333;
+        --hover-bg: #282828;
+        --stripe-bg: #242424;
+        --offline-bg: rgba(244, 67, 54, 0.15);
+        --totals-bg: #252525;
+    }
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+}
+header {
+    background: var(--header-bg);
+    color: var(--header-text);
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+header h1 { font-size: 16px; font-weight: 600; }
+.controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 20px;
+    background: var(--card-bg);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+}
+.controls button {
+    background: var(--header-bg);
+    color: #fff;
+    border: none;
+    padding: 6px 14px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+}
+.controls button:hover { opacity: 0.85; }
+.controls .info { color: var(--text-muted); font-size: 12px; }
+.controls .info .offline-count { color: #f44336; font-weight: 600; }
+.controls input[type="text"] {
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 12px;
+    background: var(--bg);
+    color: var(--text);
+    width: 200px;
+}
+.table-wrap {
+    overflow-x: auto;
+    padding: 0 20px 20px;
+}
+table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--card-bg);
+    margin-top: 10px;
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+th, td {
+    padding: 7px 10px;
+    text-align: right;
+    white-space: nowrap;
+    border-bottom: 1px solid var(--border);
+}
+th {
+    background: var(--header-bg);
+    color: var(--header-text);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    cursor: pointer;
+    user-select: none;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+th:hover { opacity: 0.85; }
+th .sort-arrow { margin-left: 3px; font-size: 10px; }
+td:first-child, th:first-child { text-align: left; }
+td:nth-child(2), th:nth-child(2) { text-align: left; }
+td:nth-child(3), th:nth-child(3) { text-align: left; }
+td:nth-child(4), th:nth-child(4) { text-align: left; }
+tbody tr:nth-child(even) td { background: var(--stripe-bg); }
+tr:hover td { background: var(--hover-bg); }
+tbody tr.offline td, tbody tr.offline:nth-child(even) td { background: var(--offline-bg); }
+tbody tr.offline:hover td { background: rgba(244, 67, 54, 0.2); }
+tr.totals td {
+    background: var(--totals-bg);
+    font-weight: 600;
+    border-top: 2px solid var(--border);
+}
+.status-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+    vertical-align: middle;
+}
+.status-dot.online { background: #4caf50; }
+.status-dot.offline { background: #f44336; }
+a.node-link {
+    color: var(--text);
+    text-decoration: none;
+    font-weight: 700;
+}
+a.node-link:hover { text-decoration: underline; }
+.green { color: #4caf50; }
+.orange { color: #ff9800; }
+.red { color: #f44336; }
+.offline-text { color: #f44336; font-style: italic; font-size: 12px; }
+.loading {
+    text-align: center;
+    padding: 40px;
+    color: var(--text-muted);
+}
+footer.legal {
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+    padding: 16px 8px 24px;
+}
+footer.legal a { color: inherit; }
+</style>
+</head>
+<body>
+<header>
+    <h1>Infrastructure Monitor</h1>
+    <span id="clock" style="font-size:12px;opacity:0.8"></span>
+</header>
+<div class="controls">
+    <button onclick="refresh()">Refresh</button>
+    <span class="info">
+        Updated: <span id="updated">-</span> &nbsp;|&nbsp;
+        <span id="counts"></span>
+    </span>
+    <input type="text" id="filter" placeholder="Filter nodes..." oninput="applyFilter()">
+</div>
+<div class="table-wrap">
+    <table>
+        <thead id="thead"></thead>
+        <tbody id="tbody"></tbody>
+    </table>
+</div>
+<div class="loading" id="loading">Loading...</div>
+<footer class="legal">
+    llamastats &middot; <a href="/source">source</a> &middot;
+    <a href="/license">AGPL-3.0</a> &middot;
+    <a href="/third-party-licenses">third-party licenses</a> &middot;
+    design adapted from <a href="https://github.com/lukastautz/ltstats" rel="noopener">ltstats</a>
+</footer>
+
+<script>
+const COLUMNS = [
+    {key: "name",       label: "Name",      fmt: null,       align: "left"},
+    {key: "provider",   label: "Provider",   fmt: null,       align: "left"},
+    {key: "kernel",     label: "Kernel",     fmt: fmtKernel,  align: "left"},
+    {key: "cpu_model",  label: "CPU",        fmt: fmtCpu,     align: "left"},
+    {key: "cores",      label: "Cores",      fmt: null},
+    {key: "uptime",     label: "Uptime",     fmt: fmtUptime},
+    {key: "cpu_pct",    label: "CPU%",       fmt: v => fmtPct(v), color: v => colorPct(v, 65, 85)},
+    {key: "iowait_pct", label: "IOwait%",    fmt: v => fmtPct(v), color: v => colorPct(v, 10, 30)},
+    {key: "steal_pct",  label: "Steal%",     fmt: v => fmtPct(v), color: v => colorPct(v, 5, 10)},
+    {key: "ram_total",  label: "RAM",        fmt: fmtBytes},
+    {key: "ram_pct",    label: "RAM%",       fmt: v => fmtPct(v), color: v => colorPct(v, 65, 85)},
+    {key: "swap_total", label: "Swap",       fmt: fmtBytes},
+    {key: "swap_pct",   label: "Swap%",      fmt: v => fmtPct(v), color: v => colorPct(v, 50, 80)},
+    {key: "disk_total", label: "Disk",       fmt: fmtBytes},
+    {key: "disk_pct",   label: "Disk%",      fmt: v => fmtPct(v), color: v => colorPct(v, 75, 90)},
+    {key: "net_rx",     label: "Net RX",     fmt: fmtSpeed},
+    {key: "net_tx",     label: "Net TX",     fmt: fmtSpeed},
+    {key: "disk_read",  label: "Read IO",    fmt: fmtSpeed},
+    {key: "disk_write", label: "Write IO",   fmt: fmtSpeed},
+    {key: "last_scrape", label: "Last Updated", fmt: fmtAgo},
+];
+
+let monitors = [];
+let sortCol = "name";
+let sortAsc = true;
+let filterText = "";
+let refreshTimer = null;
+
+// Formatting helpers
+function fmtPct(v) { return v != null ? v.toFixed(1) + "%" : "-"; }
+function fmtKernel(v) { return v ? v.replace(/-cloud-amd64$/, "").replace(/-amd64$/, "") : "-"; }
+function fmtCpu(v) { return v ? v.replace(/\(R\)/g, "").replace(/\(TM\)/g, "").replace(/ CPU/g, "").replace(/ Processor/g, "").trim() : "-"; }
+
+function fmtAgo(v) {
+    if (v == null || v === 0) return "-";
+    const ago = Math.floor(Date.now() / 1000 - v);
+    if (ago < 0) return "just now";
+    if (ago < 60) return ago + "s ago";
+    if (ago < 3600) return Math.floor(ago / 60) + "m ago";
+    if (ago < 86400) return Math.floor(ago / 3600) + "h " + Math.floor((ago % 3600) / 60) + "m ago";
+    return Math.floor(ago / 86400) + "d ago";
+}
+
+function fmtBytes(v) {
+    if (v == null || v === 0) return "-";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i > 1 ? 1 : 0) + " " + units[i];
+}
+
+function fmtSpeed(v) {
+    if (v == null) return "-";
+    if (v === 0) return "0 B/s";
+    const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i > 0 ? 1 : 0) + " " + units[i];
+}
+
+function fmtUptime(v) {
+    if (v == null || v === 0) return "-";
+    const d = Math.floor(v / 86400);
+    const h = Math.floor((v % 86400) / 3600);
+    const m = Math.floor((v % 3600) / 60);
+    if (d > 0) return d + "d " + h + "h " + m + "m";
+    if (h > 0) return h + "h " + m + "m";
+    return m + "m";
+}
+
+function colorPct(v, warn, crit) {
+    if (v == null) return "";
+    if (v >= crit) return "red";
+    if (v >= warn) return "orange";
+    return "green";
+}
+
+function fmtDowntime(secs) {
+    if (secs < 0) secs = 0;
+    const s = Math.floor(secs) % 60;
+    const m = Math.floor(secs / 60) % 60;
+    const h = Math.floor(secs / 3600) % 24;
+    const d = Math.floor(secs / 86400);
+    if (d > 0) return d + "d " + h + "h " + m + "m " + s + "s";
+    if (h > 0) return h + "h " + m + "m " + s + "s";
+    if (m > 0) return m + "m " + s + "s";
+    return s + "s";
+}
+
+function fmtOfflineSince(ts) {
+    if (ts == null) return "Offline";
+    const d = new Date(ts * 1000);
+    const h = d.getHours();
+    const ampm = h >= 12 ? "PM" : "AM";
+    const h12 = h % 12 || 12;
+    const pad = n => String(n).padStart(2, "0");
+    const dateStr = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+        " " + pad(h12) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) + " " + ampm;
+    const elapsed = Date.now() / 1000 - ts;
+    return "Offline since " + dateStr + " (" + fmtDowntime(elapsed) + ")";
+}
+
+// Build table header
+function buildHeader() {
+    const tr = document.createElement("tr");
+    COLUMNS.forEach(col => {
+        const th = document.createElement("th");
+        th.textContent = col.label;
+        th.onclick = () => {
+            if (sortCol === col.key) sortAsc = !sortAsc;
+            else { sortCol = col.key; sortAsc = true; }
+            renderTable();
+        };
+        const arrow = document.createElement("span");
+        arrow.className = "sort-arrow";
+        arrow.id = "sort-" + col.key;
+        th.appendChild(arrow);
+        tr.appendChild(th);
+    });
+    document.getElementById("thead").innerHTML = "";
+    document.getElementById("thead").appendChild(tr);
+}
+
+function updateSortArrows() {
+    COLUMNS.forEach(col => {
+        const el = document.getElementById("sort-" + col.key);
+        if (el) el.textContent = sortCol === col.key ? (sortAsc ? " ▲" : " ▼") : "";
+    });
+}
+
+// Sort & render
+function renderTable() {
+    const tbody = document.getElementById("tbody");
+    tbody.innerHTML = "";
+    updateSortArrows();
+
+    let filtered = monitors;
+    if (filterText) {
+        const f = filterText.toLowerCase();
+        filtered = monitors.filter(m =>
+            m.name.toLowerCase().includes(f) ||
+            (m.provider || "").toLowerCase().includes(f) ||
+            (m.kernel || "").toLowerCase().includes(f)
+        );
+    }
+
+    // Sort: online first, then by column
+    const sorted = [...filtered].sort((a, b) => {
+        let va = a[sortCol], vb = b[sortCol];
+        if (typeof va === "string") va = va.toLowerCase();
+        if (typeof vb === "string") vb = vb.toLowerCase();
+        if (va == null) va = sortAsc ? Infinity : -Infinity;
+        if (vb == null) vb = sortAsc ? Infinity : -Infinity;
+        if (va < vb) return sortAsc ? -1 : 1;
+        if (va > vb) return sortAsc ? 1 : -1;
+        return 0;
+    });
+
+    sorted.forEach(m => {
+        const tr = document.createElement("tr");
+        if (!m.online) tr.className = "offline";
+
+        COLUMNS.forEach((col, i) => {
+            const td = document.createElement("td");
+
+            if (i === 0) {
+                // Name column with status dot and link
+                const dot = document.createElement("span");
+                dot.className = "status-dot " + (m.online ? "online" : "offline");
+                td.appendChild(dot);
+
+                if (m.online) {
+                    const a = document.createElement("a");
+                    a.className = "node-link";
+                    a.href = "/monitor/" + encodeURIComponent(m.id);
+                    a.textContent = m.name;
+                    td.appendChild(a);
+                } else {
+                    const span = document.createElement("span");
+                    span.textContent = m.name;
+                    td.appendChild(span);
+                    // Add offline notice spanning remaining cols
+                }
+            } else if (!m.online && i === 1) {
+                // Show provider for offline rows
+                td.textContent = m.provider || "-";
+                td.style.textAlign = "left";
+            } else if (!m.online && i === 2) {
+                td.colSpan = COLUMNS.length - 2;
+                td.className = "offline-text";
+                td.style.textAlign = "left";
+                td.textContent = fmtOfflineSince(m.offline_since);
+                if (m.offline_since) td.setAttribute("data-offline-since", m.offline_since);
+                tr.appendChild(td);
+                return; // Skip remaining columns for offline rows
+            } else if (!m.online) {
+                return; // Already handled by colspan
+            } else {
+                const val = m[col.key];
+                const text = col.fmt ? col.fmt(val) : (val != null ? val : "-");
+                td.textContent = text;
+                if (col.key === "last_scrape" && val) {
+                    td.setAttribute("data-scrape-ts", val);
+                }
+                if (col.color) {
+                    const c = col.color(val);
+                    if (c) td.className = c;
+                }
+            }
+            tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+    });
+
+    // Totals/averages row
+    const onlineNodes = filtered.filter(m => m.online);
+    if (onlineNodes.length >= 2) {
+        const tr = document.createElement("tr");
+        tr.className = "totals";
+        COLUMNS.forEach((col, i) => {
+            const td = document.createElement("td");
+            if (i === 0) {
+                td.textContent = "Totals / Averages (" + onlineNodes.length + ")";
+                td.style.fontWeight = "600";
+            } else if (col.key === "provider" || col.key === "kernel" || col.key === "vm_vendor" || col.key === "cpu_model" || col.key === "last_scrape") {
+                td.textContent = "";
+            } else if (col.key === "cores") {
+                td.textContent = onlineNodes.reduce((s, m) => s + (m.cores || 0), 0);
+            } else if (col.key.endsWith("_pct")) {
+                const avg = onlineNodes.reduce((s, m) => s + (m[col.key] || 0), 0) / onlineNodes.length;
+                td.textContent = avg.toFixed(1) + "%";
+                if (col.color) { const c = col.color(avg); if (c) td.className = c; }
+            } else if (col.key === "ram_total" || col.key === "disk_total" || col.key === "swap_total") {
+                td.textContent = fmtBytes(onlineNodes.reduce((s, m) => s + (m[col.key] || 0), 0));
+            } else if (col.key === "net_rx" || col.key === "net_tx" || col.key === "disk_read" || col.key === "disk_write") {
+                td.textContent = fmtSpeed(onlineNodes.reduce((s, m) => s + (m[col.key] || 0), 0));
+            } else if (col.key === "uptime") {
+                const avg = onlineNodes.reduce((s, m) => s + (m.uptime || 0), 0) / onlineNodes.length;
+                td.textContent = fmtUptime(avg);
+            } else {
+                td.textContent = "";
+            }
+            tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+    }
+}
+
+// Fetch data
+async function fetchData() {
+    try {
+        const resp = await fetch("/api/overview");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const data = await resp.json();
+        monitors = data.monitors;
+        document.getElementById("loading").style.display = "none";
+        document.getElementById("updated").textContent = new Date().toLocaleTimeString();
+        document.getElementById("counts").innerHTML =
+            data.total + " total" +
+            (data.offline > 0 ? ', <span class="offline-count">' + data.offline + " offline</span>" : "");
+        renderTable();
+    } catch (e) {
+        document.getElementById("loading").textContent = "Error loading data: " + e.message;
+        document.getElementById("loading").style.display = "block";
+    }
+}
+
+function refresh() {
+    fetchData();
+}
+
+function applyFilter() {
+    filterText = document.getElementById("filter").value;
+    renderTable();
+}
+
+// Init
+buildHeader();
+fetchData();
+refreshTimer = setInterval(fetchData, 20000);
+
+// Clock + tick up "Last Updated" cells every second
+setInterval(() => {
+    document.getElementById("clock").textContent = new Date().toLocaleTimeString();
+    document.querySelectorAll("td[data-scrape-ts]").forEach(td => {
+        td.textContent = fmtAgo(parseFloat(td.getAttribute("data-scrape-ts")));
+    });
+    document.querySelectorAll("td[data-offline-since]").forEach(td => {
+        td.textContent = fmtOfflineSince(parseFloat(td.getAttribute("data-offline-since")));
+    });
+}, 1000);
+</script>
+</body>
+</html>

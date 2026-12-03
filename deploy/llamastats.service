@@ -1,0 +1,41 @@
+# llamastats — Prometheus node-exporter dashboard.
+#
+# Expects the binary at /usr/local/bin/llamastats. Stateless: no config file
+# or data directory, and DynamicUser allocates a throwaway user at runtime.
+# Set PROMETHEUS_URL below (or override with `systemctl edit llamastats`).
+
+[Unit]
+Description=llamastats dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+Environment=PROMETHEUS_URL=http://localhost:9090
+Environment=LISTEN_ADDR=:8080
+ExecStart=/usr/local/bin/llamastats
+Restart=on-failure
+RestartSec=5
+
+# Hardening. DynamicUser=yes already implies NoNewPrivileges, PrivateTmp,
+# ProtectSystem=strict, ProtectHome=read-only, RemoveIPC and
+# RestrictSUIDSGID; the lines below cover the rest.
+ProtectHome=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

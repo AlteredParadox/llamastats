@@ -1,0 +1,10 @@
+ltstats — https://github.com/lukastautz/ltstats
+Copyright 2025 Lukas Tautz
+
+Licensed under the GNU General Public License, version 3 (see LICENSE in
+this directory).
+
+llamastats' web pages (internal/web/static/index.html and monitor.html)
+adapt the layout, look and stylesheet of ltstats' status and monitor pages.
+They are combined into llamastats, which is licensed under the GNU AGPL
+version 3 or later, as permitted by section 13 of the GNU GPL version 3.
