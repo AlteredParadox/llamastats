@@ -273,36 +273,25 @@ func TestOverview(t *testing.T) {
 	if out["total"] != 5.0 || out["online"] != 2.0 || out["offline"] != 3.0 {
 		t.Fatalf("totals = %v/%v/%v, want 5/2/3", out["total"], out["online"], out["offline"])
 	}
-	mons := out["monitors"].([]any)
 	byID := map[string]map[string]any{}
-	for _, mon := range mons {
+	for _, mon := range out["monitors"].([]any) {
 		mm := mon.(map[string]any)
 		byID[mm["id"].(string)] = mm
 	}
-
-	alpha := byID["alpha:9100"]
-	want := map[string]any{
-		"online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
+	expectFields(t, "alpha", byID["alpha:9100"], map[string]any{
+		"name": "alpha", "online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
 		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35,
 		"last_scrape": 1796299990.0, // timestamp(up), not the evaluation time
-	}
-	for k, v := range want {
-		if alpha[k] != v {
-			t.Errorf("alpha.%s = %v, want %v", k, alpha[k], v)
-		}
-	}
-
-	bravo := byID["bravo:9100"]
-	if bravo["online"] != false || bravo["provider"] != "hetzner" || bravo["offline_since"] != fakeTime-85 {
-		t.Errorf("bravo = %v", js(bravo))
-	}
-	if _, ok := bravo["kernel"]; ok {
+	})
+	expectFields(t, "bravo", byID["bravo:9100"], map[string]any{
+		"name": "bravo", "online": false, "provider": "hetzner", "offline_since": fakeTime - 85,
+	})
+	if _, ok := byID["bravo:9100"]["kernel"]; ok {
 		t.Error("offline monitor must not carry online-only keys")
 	}
-
 	charlie, ok := byID["charlie:9100"]
 	if !ok {
-		t.Fatalf("charlie missing (falls back to instance as id): %v", js(mons))
+		t.Fatalf("charlie missing: %v", js(byID))
 	}
 	if v, present := charlie["offline_since"]; !present || v != nil {
 		t.Errorf("charlie.offline_since = %v (present %v), want null", v, present)
@@ -310,21 +299,26 @@ func TestOverview(t *testing.T) {
 
 	// Two instances report nodename "delta": both are listed, by instance,
 	// and flagged; neither hides the other.
-	live, old := byID["delta.example:9100"], byID["10.0.0.4:9100"]
-	if live["name"] != "delta" || live["online"] != true || live["conflict"] != true ||
-		live["provider"] != "new" || live["kernel"] != "6.12" || live["swap_pct"] != 12.2 || live["cpu_pct"] != 0.2 {
-		t.Errorf("live delta row = %v", js(live))
-	}
-	if old["name"] != "delta" || old["online"] != false || old["conflict"] != true || old["provider"] != "old" {
-		t.Errorf("offline delta row = %v", js(old))
-	}
+	expectFields(t, "live delta", byID["delta.example:9100"], map[string]any{
+		"name": "delta", "online": true, "conflict": true, "provider": "new", "kernel": "6.12", "swap_pct": 12.2, "cpu_pct": 0.2,
+	})
+	expectFields(t, "offline delta", byID["10.0.0.4:9100"], map[string]any{
+		"name": "delta", "online": false, "conflict": true, "provider": "old",
+	})
 	for _, id := range []string{"alpha:9100", "bravo:9100", "charlie:9100"} {
 		if _, ok := byID[id]["conflict"]; ok {
 			t.Errorf("%s flagged as a conflict", id)
 		}
 	}
-	if alpha["name"] != "alpha" || bravo["name"] != "bravo" {
-		t.Errorf("names = %v / %v", alpha["name"], bravo["name"])
+}
+
+// expectFields checks the given fields of one decoded row.
+func expectFields(t *testing.T, what string, row, want map[string]any) {
+	t.Helper()
+	for k, v := range want {
+		if row[k] != v {
+			t.Errorf("%s.%s = %v, want %v", what, k, row[k], v)
+		}
 	}
 }
 
