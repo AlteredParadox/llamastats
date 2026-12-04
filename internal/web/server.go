@@ -26,8 +26,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,6 +68,13 @@ type Deps struct {
 	License            []byte
 	ThirdPartyLicenses []byte
 
+	// AllowedHosts, when non-empty, is the list of Host header values
+	// (hostnames or IPs, without port, matched case-insensitively) the
+	// server answers; any other Host gets 421. It defends against DNS
+	// rebinding, where a hostile page re-points its own name at this
+	// server. Empty means any Host is accepted.
+	AllowedHosts []string
+
 	// Now and CacheTTL default to time.Now and 15s; tests override them.
 	Now      func() time.Time
 	CacheTTL time.Duration
@@ -80,6 +89,8 @@ type Server struct {
 	thirdParty []byte
 	now        func() time.Time
 	cacheTTL   time.Duration
+	// allowedHosts is nil when every Host is accepted.
+	allowedHosts map[string]bool
 
 	indexHTML   []byte
 	monitorHTML []byte
@@ -125,6 +136,14 @@ func New(d Deps) *Server {
 	if s.cacheTTL == 0 {
 		s.cacheTTL = defaultCacheTTL
 	}
+	for _, h := range d.AllowedHosts {
+		if h = normalizeHost(h); h != "" {
+			if s.allowedHosts == nil {
+				s.allowedHosts = map[string]bool{}
+			}
+			s.allowedHosts[h] = true
+		}
+	}
 	// Embedded at build time, so a read failure is a broken build.
 	s.indexHTML = mustRead("static/index.html")
 	s.monitorHTML = mustRead("static/monitor.html")
@@ -148,15 +167,47 @@ func (s *Server) Handler() http.Handler {
 	static, _ := fs.Sub(staticFS, "static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(static))))
 
-	mux.HandleFunc("GET /api/overview", s.handleOverview)
-	mux.HandleFunc("GET /api/detail/{node}/{period}/{back}", s.handleDetail)
+	mux.Handle("GET /api/overview", noStore(s.handleOverview))
+	mux.Handle("GET /api/detail/{node}/{period}/{back}", noStore(s.handleDetail))
 
 	// AGPL §13: the license texts and the source offer, for every user.
 	mux.Handle("GET /license", serveLegalText(s.license, "license text not embedded in this build"))
 	mux.Handle("GET /third-party-licenses", serveLegalText(s.thirdParty, "third-party notices not embedded in this build"))
 	mux.HandleFunc("GET /source", s.handleSource)
 
-	return securityHeaders(mux)
+	return securityHeaders(s.checkHost(mux))
+}
+
+// normalizeHost lowercases a host and strips any port and IPv6 brackets.
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]"))
+}
+
+// checkHost rejects requests whose Host is not in the allowlist, if one is
+// configured.
+func (s *Server) checkHost(next http.Handler) http.Handler {
+	if s.allowedHosts == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowedHosts[normalizeHost(r.Host)] {
+			http.Error(w, "misdirected request", http.StatusMisdirectedRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// noStore marks API replies uncacheable: they are live monitoring data.
+func noStore(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		h(w, r)
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {

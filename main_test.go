@@ -37,7 +37,7 @@ func TestEnvOr(t *testing.T) {
 
 // The binary embeds and serves its own license (AGPL §13).
 func TestServerServesEmbeddedLicense(t *testing.T) {
-	srv := newHTTPServer(":0", "http://127.0.0.1:1", slog.New(slog.DiscardHandler))
+	srv := newHTTPServer(":0", "http://127.0.0.1:1", nil, slog.New(slog.DiscardHandler))
 	if srv.ReadHeaderTimeout == 0 {
 		t.Error("ReadHeaderTimeout unset")
 	}
@@ -50,5 +50,32 @@ func TestServerServesEmbeddedLicense(t *testing.T) {
 	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/third-party-licenses", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("/third-party-licenses status %d", rec.Code)
+	}
+}
+
+// The startup log must not print a password embedded in PROMETHEUS_URL.
+func TestRedactURL(t *testing.T) {
+	cases := map[string]string{
+		"http://localhost:9090":                   "http://localhost:9090",
+		"https://user:s3cret@prom.example:9090/x": "https://user:xxxxx@prom.example:9090/x",
+		"http://[::1:9090":                        "(unparseable URL)",
+	}
+	for in, want := range cases {
+		if got := redactURL(in); got != want {
+			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
+		}
+		if strings.Contains(redactURL(in), "s3cret") {
+			t.Errorf("password leaked: %q", redactURL(in))
+		}
+	}
+}
+
+func TestSplitList(t *testing.T) {
+	got := splitList(" a.example, ,b.example:8080,")
+	if strings.Join(got, "|") != "a.example|b.example:8080" {
+		t.Errorf("splitList = %q", got)
+	}
+	if splitList("") != nil {
+		t.Error("empty list should be nil (allowlist off)")
 	}
 }

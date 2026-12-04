@@ -23,8 +23,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,8 +48,29 @@ func envOr(key, def string) string {
 	return def
 }
 
+// splitList splits a comma-separated list, dropping empty entries.
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// redactURL hides any password in a URL before it is logged. A URL that
+// does not parse is not logged at all, since it may still hold a secret.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(unparseable URL)"
+	}
+	return u.Redacted()
+}
+
 // newHTTPServer wires the dashboard to a Prometheus server.
-func newHTTPServer(addr, promURL string, logger *slog.Logger) *http.Server {
+func newHTTPServer(addr, promURL string, allowedHosts []string, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Addr: addr,
 		Handler: web.New(web.Deps{
@@ -56,6 +79,7 @@ func newHTTPServer(addr, promURL string, logger *slog.Logger) *http.Server {
 			Version:            version,
 			License:            license,
 			ThirdPartyLicenses: thirdPartyLicenses,
+			AllowedHosts:       allowedHosts,
 		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		// A year-long detail view runs range queries with a 30s timeout.
@@ -69,6 +93,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	addr := flag.String("addr", envOr("LISTEN_ADDR", ":8080"), "HTTP listen address (env LISTEN_ADDR)")
 	promURL := flag.String("prometheus", envOr("PROMETHEUS_URL", "http://localhost:9090"), "Prometheus base URL (env PROMETHEUS_URL)")
+	hosts := flag.String("allowed-hosts", os.Getenv("ALLOWED_HOSTS"), "comma-separated Host names to answer; empty accepts any (env ALLOWED_HOSTS)")
 	flag.Parse()
 
 	if *showVersion {
@@ -77,9 +102,10 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	logger.Info("llamastats starting", "version", version, "prometheus", *promURL)
+	allowed := splitList(*hosts)
+	logger.Info("llamastats starting", "version", version, "prometheus", redactURL(*promURL), "allowed_hosts", allowed)
 
-	srv := newHTTPServer(*addr, *promURL, logger)
+	srv := newHTTPServer(*addr, *promURL, allowed, logger)
 
 	errc := make(chan error, 1)
 	go func() {

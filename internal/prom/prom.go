@@ -23,6 +23,7 @@ package prom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -82,10 +83,30 @@ func New(baseURL string, logger *slog.Logger) *Client {
 	}
 	return &Client{
 		base:   strings.TrimRight(baseURL, "/"),
-		http:   &http.Client{},
+		http:   &http.Client{CheckRedirect: sameOrigin},
 		logger: logger,
 	}
 }
+
+// maxRedirects matches net/http's default limit.
+const maxRedirects = 10
+
+// sameOrigin follows a redirect only when it keeps the scheme and host:port
+// of the original request. A reverse proxy in front of Prometheus may
+// redirect within itself, but the dashboard must not be steered into
+// sending requests to some other server.
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	orig := via[0].URL
+	if req.URL.Scheme != orig.Scheme || req.URL.Host != orig.Host {
+		return errCrossOriginRedirect
+	}
+	return nil
+}
+
+var errCrossOriginRedirect = errors.New("refusing cross-origin redirect")
 
 // Quote renders s as a PromQL string literal (PromQL accepts Go escapes), so
 // a label value taken from Prometheus can never break out of a selector.
