@@ -282,40 +282,40 @@ func TestOverview(t *testing.T) {
 		mm := mon.(map[string]any)
 		byID[mm["id"].(string)] = mm
 	}
-	expectFields(t, "alpha", byID["alpha"], map[string]any{
+	expectFields(t, "alpha", byID[idOf("alpha:9100")], map[string]any{
 		"name": "alpha", "online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
 		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35,
 		"last_scrape": 1796299990.0, // timestamp(up), not the evaluation time
 	})
-	expectFields(t, "bravo", byID["bravo"], map[string]any{
+	expectFields(t, "bravo", byID[idOf("bravo:9100")], map[string]any{
 		"name": "bravo", "online": false, "provider": "hetzner", "offline_since": fakeTime - 85,
 	})
-	if _, ok := byID["bravo"]["kernel"]; ok {
+	if _, ok := byID[idOf("bravo:9100")]["kernel"]; ok {
 		t.Error("offline monitor must not carry online-only keys")
 	}
-	charlie, ok := byID["charlie"]
+	charlie, ok := byID[idOf("charlie:9100")]
 	if !ok {
 		t.Fatalf("charlie missing: %v", js(byID))
 	}
 	if charlie["name"] != "charlie" {
-		t.Errorf("charlie.name = %v, want its page id (no uname to name it)", charlie["name"])
+		t.Errorf("charlie.name = %v, want its short name (no uname to name it)", charlie["name"])
 	}
 	if v, present := charlie["offline_since"]; !present || v != nil {
 		t.Errorf("charlie.offline_since = %v (present %v), want null", v, present)
 	}
 
-	// Rows are keyed by page id: the instance label without its port.
+	// Rows are keyed by page id: a hash of the instance label.
 	// Two instances report nodename "delta": both are listed, by their
 	// own ids, and flagged; neither hides the other.
-	expectFields(t, "live delta", byID["delta.example"], map[string]any{
+	expectFields(t, "live delta", byID[idOf("delta.example:9100")], map[string]any{
 		"name": "delta", "online": true, "conflict": true, "provider": "new", "kernel": "6.12", "swap_pct": 12.2, "cpu_pct": 0.2,
 	})
-	expectFields(t, "offline delta", byID["10.0.0.4"], map[string]any{
+	expectFields(t, "offline delta", byID[idOf("10.0.0.4:9100")], map[string]any{
 		"name": "delta", "online": false, "conflict": true, "provider": "old",
 	})
-	for _, id := range []string{"alpha", "bravo", "charlie"} {
-		if _, ok := byID[id]["conflict"]; ok {
-			t.Errorf("%s flagged as a conflict", id)
+	for _, inst := range []string{"alpha:9100", "bravo:9100", "charlie:9100"} {
+		if _, ok := byID[idOf(inst)]["conflict"]; ok {
+			t.Errorf("%s flagged as a conflict", inst)
 		}
 	}
 }
@@ -728,44 +728,56 @@ func TestDetailOfflineHostNeedsNoHistory(t *testing.T) {
 	}
 }
 
+// idOf is the page id of an instance with no colliding neighbours.
+func idOf(inst string) string { return idHash(inst)[:idLen] }
+
 func TestPageIDs(t *testing.T) {
-	cases := []struct {
-		suffix string
-		insts  []string
-		want   map[string]string
-	}{
-		{"", []string{"a:9100", "b.example.net:9100", "10.0.0.1:9100", "[2001:db8::1]:9100", "prod/web01"},
-			map[string]string{"a:9100": "a", "b.example.net:9100": "b.example.net", "10.0.0.1:9100": "10.0.0.1",
-				"[2001:db8::1]:9100": "2001:db8::1", "prod/web01": "prod/web01"}},
-		{".example.net", []string{"b.example.net:9100", "c.EXAMPLE.NET", "example.net:9100", "d.other:9100", "x:http"},
-			map[string]string{"b.example.net:9100": "b", "c.EXAMPLE.NET": "c", "example.net:9100": "example.net",
-				"d.other:9100": "d.other", "x:http": "x:http"}},
-		// Shared short forms fall back to full labels, for both hosts.
-		{"", []string{"a:9100", "a:9200", "b:9100"},
-			map[string]string{"a:9100": "a:9100", "a:9200": "a:9200", "b:9100": "b"}},
-		{".x", []string{"a.x:9100", "a:9100"}, map[string]string{"a.x:9100": "a.x:9100", "a:9100": "a:9100"}},
-		// Two exporters on one host keep their ports, but not the domain.
-		{".example.net", []string{"box1.example.net:9100", "box1.example.net:9200", "box2.example.net:9100"},
-			map[string]string{"box1.example.net:9100": "box1:9100", "box1.example.net:9200": "box1:9200", "box2.example.net:9100": "box2"}},
-		{"", []string{"[2001:db8::1]:9100", "[2001:db8::1]:9200"},
-			map[string]string{"[2001:db8::1]:9100": "[2001:db8::1]:9100", "[2001:db8::1]:9200": "[2001:db8::1]:9200"}},
-		// Several up series for one target still give one host.
-		{"", []string{"a:9100", "a:9100"}, map[string]string{"a:9100": "a"}},
-		// A short form equal to another host's full label is not used.
-		{".x", []string{"h:1", "h:1.x"}, map[string]string{"h:1": "h", "h:1.x": "h:1.x"}},
+	insts := []string{"a:9100", "a:9100", "b.example.net:9100", "prod/web01", "[2001:db8::1]:9100"}
+	ids := pageIDs(insts)
+	if len(ids) != 4 {
+		t.Fatalf("ids = %v, want one per distinct label", ids)
 	}
-	for _, c := range cases {
-		got := pageIDs(c.insts, normalizeSuffix(c.suffix))
-		if js(got) != js(c.want) {
-			t.Errorf("pageIDs(%q, %v) = %s, want %s", c.suffix, c.insts, js(got), js(c.want))
+	for inst, id := range ids {
+		if id != idOf(inst) || !regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(id) {
+			t.Errorf("id(%q) = %q", inst, id)
 		}
-		for inst, id := range c.want {
-			if r := instanceFor(id, c.insts, normalizeSuffix(c.suffix)); r != inst {
-				t.Errorf("instanceFor(%q) = %q, want %q", id, r, inst)
-			}
-			if r := instanceFor(inst, c.insts, normalizeSuffix(c.suffix)); r != inst {
-				t.Errorf("full label %q resolves to %q", inst, r)
-			}
+		if r := instanceFor(id, insts); r != inst {
+			t.Errorf("instanceFor(%q) = %q, want %q", id, r, inst)
+		}
+		if r := instanceFor(inst, insts); r != inst {
+			t.Errorf("full label %q resolves to %q", inst, r)
+		}
+	}
+	// Ids depend on the label alone, not on the rest of the fleet.
+	if pageIDs([]string{"a:9100"})["a:9100"] != ids["a:9100"] {
+		t.Error("an id changed with fleet membership")
+	}
+	if r := instanceFor(ids["a:9100"], []string{"b.example.net:9100"}); r != "" {
+		t.Errorf("a removed target's id resolves to %q", r)
+	}
+}
+
+// Short ids that collide fall back to full hashes, for both hosts.
+func TestPageIDCollision(t *testing.T) {
+	old := idHash
+	t.Cleanup(func() { idHash = old })
+	idHash = func(inst string) string { return "000000000000" + inst }
+	ids := pageIDs([]string{"x", "y", "z"})
+	if ids["x"] != "000000000000x" || ids["y"] != "000000000000y" {
+		t.Errorf("ids = %v, want full hashes", ids)
+	}
+	if r := instanceFor("000000000000", []string{"x", "y"}); r != "" {
+		t.Errorf("ambiguous short id resolves to %q", r)
+	}
+}
+
+func TestShortNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"box1.example.net:9100": "box1", "box1.EXAMPLE.NET": "box1", "example.net:9100": "example.net",
+		"d.other:9100": "d.other", "x:http": "x:http", "[2001:db8::1]:9100": "2001:db8::1",
+	} {
+		if got := shortName(in, ".example.net"); got != want {
+			t.Errorf("shortName(%q) = %q, want %q", in, got, want)
 		}
 	}
 	for in, want := range map[string]string{"": "", " . ": "", "example.net": ".example.net", ".example.net.": ".example.net"} {
@@ -775,25 +787,17 @@ func TestPageIDs(t *testing.T) {
 	}
 }
 
-// With HOST_SUFFIX set, the domain leaves the overview and the URLs: the
-// short id addresses the host, and the full label still works for links
-// made before ids were shortened.
+// With HOST_SUFFIX set, the domain leaves the overview: names lose it and
+// ids are hashes. A detail page is reachable by id and by full label.
 func TestHostSuffix(t *testing.T) {
 	f := newFakeProm(t)
 	s := New(Deps{Prom: f.client(), HostSuffix: "example"})
 	h := s.Handler()
-	out := decode(t, get(t, h, "/api/overview"))
-	ids := map[string]bool{}
-	for _, mon := range out["monitors"].([]any) {
-		ids[mon.(map[string]any)["id"].(string)] = true
+	body := get(t, h, "/api/overview").Body.String()
+	if strings.Contains(body, "example") || !strings.Contains(body, idOf("delta.example:9100")) {
+		t.Errorf("overview = %s", body)
 	}
-	if !ids["delta"] || ids["delta.example"] || ids["delta.example:9100"] {
-		t.Errorf("ids = %v, want delta.example:9100 shown as delta", ids)
-	}
-	if strings.Contains(get(t, h, "/api/overview").Body.String(), ".example") {
-		t.Error("overview still carries the suffix")
-	}
-	for _, id := range []string{"delta", "delta.example:9100"} {
+	for _, id := range []string{idOf("delta.example:9100"), "delta.example:9100"} {
 		f.mu.Lock()
 		f.queries = nil
 		f.mu.Unlock()
@@ -808,37 +812,27 @@ func TestHostSuffix(t *testing.T) {
 			t.Errorf("%s did not resolve to delta.example:9100", id)
 		}
 	}
-	if code := get(t, h, "/api/detail/delta.example/6h/0").Code; code != http.StatusNotFound {
-		t.Errorf("half-shortened id = %d, want 404", code)
+	for _, id := range []string{"delta", "delta.example"} {
+		if code := get(t, h, "/api/detail/"+id+"/6h/0").Code; code != http.StatusNotFound {
+			t.Errorf("%s = %d, want 404", id, code)
+		}
 	}
-}
-
-// Two targets on one host differ only by port: neither gets the bare
-// host name, so neither can be mistaken for the other.
-func TestDetailAmbiguousShortID(t *testing.T) {
-	s, f, _ := newTestServer(t)
-	f.extraUp = map[string]string{"alpha:9200": "1"}
-	h := s.Handler()
-	if code := get(t, h, "/api/detail/alpha/6h/0").Code; code != http.StatusNotFound {
-		t.Errorf("ambiguous short id = %d, want 404", code)
-	}
-	decode(t, get(t, h, "/api/detail/alpha:9200/6h/0"))
 }
 
 // A host reporting its FQDN as nodename is shown without the suffix too,
-// in the overview and on its detail page.
+// in the overview and on its detail page; one reporting nothing is shown
+// by its short name.
 func TestHostSuffixTrimsNodenames(t *testing.T) {
 	f := &fleet{uname: map[string]unameInfo{"a.example.net:9100": {nodename: "a.EXAMPLE.net"}, "b:9100": {nodename: "b"}}}
-	ids := pageIDs([]string{"a.example.net:9100", "b:9100", "c:9100"}, ".example.net")
-	got := displayNames(f, ids, ".example.net")
-	want := map[string]string{"a.example.net:9100": "a", "b:9100": "b", "c:9100": "c"}
+	got := displayNames(f, []string{"a.example.net:9100", "b:9100", "c.example.net:9100"}, ".example.net")
+	want := map[string]string{"a.example.net:9100": "a", "b:9100": "b", "c.example.net:9100": "c"}
 	if js(got) != js(want) {
 		t.Errorf("displayNames = %s, want %s", js(got), js(want))
 	}
 	info := shapeInfo("a", ".example.net", map[string][]prom.Sample{
 		"uname": {{Metric: lbl("a.example.net:9100", "nodename", "a.example.net", "release", "6.1")}},
 	})
-	if info["nodename"] != "a" {
-		t.Errorf("detail nodename = %v, want a", info["nodename"])
+	if info["nodename"] != "a" || info["name"] != "a" {
+		t.Errorf("detail nodename/name = %v/%v, want a/a", info["nodename"], info["name"])
 	}
 }

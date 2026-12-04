@@ -13,18 +13,16 @@ standard library only, single static binary with the web UI embedded.
 - **Per-disk breakdown**: device, mountpoint, usage bar and capacity per filesystem
 - **Offline detection**: red-highlighted rows with "offline since" timestamps
   and live downtime counters
-- **Hosts can't impersonate each other**: detail pages are addressed by the
-  Prometheus `instance` label, which your scrape config sets, not by the
-  nodename each host reports about itself. The port is dropped, and so is
-  `HOST_SUFFIX` if set: `web01.example.net:9100` becomes `/monitor/web01`
-  with `HOST_SUFFIX=example.net`, and a nodename of `web01.example.net` is
-  shown as `web01`. Where two targets would get the same short name, they
-  keep their ports (`web01:9100`, `web01:9200`), and only fall back to the
-  full label if that still clashes. Full labels are also accepted in URLs.
-  The overview shows the nodename; if two
-  instances report the same one, both are listed with their id and a ⚠
-  marker. During a relabel (e.g. IP → FQDN) a host can briefly appear twice
-  this way, until Prometheus marks the old series stale
+- **Hosts can't impersonate each other**: detail pages are addressed by a
+  hash of the Prometheus `instance` label (`/monitor/3f9a2c1b07de`), which
+  your scrape config sets, not by the nodename each host reports about
+  itself. The hash keeps the scrape domain out of URLs and depends only on
+  that label, so a link always means the same target (and 404s once it is
+  gone). Full instance labels are also accepted in URLs. The overview shows
+  the nodename, without `HOST_SUFFIX` if set; if two instances report the
+  same one, both are listed with their id and a ⚠ marker. During a relabel
+  (e.g. IP → FQDN) a host can briefly appear twice this way, until
+  Prometheus marks the old series stale
 - **Live updates**: overview refreshes every 20s, detail pages every 30s
 - **Dark/light mode** following `prefers-color-scheme`
 - **Color-coded thresholds** for CPU, RAM, Swap, Disk, IOwait and Steal
@@ -54,7 +52,7 @@ Browser  -->  llamastats  -->  Prometheus  -->  node-exporter (per host)
 | `-prometheus` | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus base URL     |
 | `-addr`       | `LISTEN_ADDR`    | `:8080`                 | HTTP listen address     |
 | `-allowed-hosts` | `ALLOWED_HOSTS` | empty (any Host)     | Comma-separated host names the server answers |
-| `-host-suffix` | `HOST_SUFFIX`   | empty                   | Domain dropped from instance labels in host URLs and names (e.g. `example.net`) |
+| `-host-suffix` | `HOST_SUFFIX`   | empty                   | Domain dropped from displayed host names (e.g. `example.net`) |
 | `-version`    |                  |                         | Print version and exit  |
 
 Flags win over environment variables.

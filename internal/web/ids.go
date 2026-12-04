@@ -17,16 +17,65 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"strings"
 )
 
-// Page ids. A host's page is addressed by a short form of its Prometheus
-// instance label: the scrape config sets that label and the host cannot,
-// unlike its self-reported nodename, so no host can claim another's page.
-// The short form drops a numeric port and the configured host suffix, so
-// "box1.example.net:9100" becomes "box1" with suffix ".example.net"; see
-// pageIDs for how clashes are resolved.
+// Page ids. A host's page is addressed by a hash of its Prometheus instance
+// label: the scrape config sets that label and the host cannot, unlike its
+// self-reported nodename, so no host can claim another's page. A hash
+// rather than the label keeps the scrape domain out of URLs, and unlike a
+// shortened label it depends on nothing but the label itself, so a link
+// keeps naming the same target however the rest of the fleet changes, and
+// 404s once that target is gone.
+
+// idLen is the length, in hex digits, of a page id (48 bits).
+const idLen = 12
+
+// idHash is the full hex hash of an instance label; a variable so tests
+// can force a collision.
+var idHash = func(inst string) string {
+	sum := sha256.Sum256([]byte(inst))
+	return hex.EncodeToString(sum[:])
+}
+
+// pageIDs maps each instance to its page id: the first idLen hex digits of
+// its hash, or the whole hash for instances whose short ids collide.
+func pageIDs(instances []string) map[string]string {
+	count := map[string]int{}
+	ids := make(map[string]string, len(instances))
+	for _, inst := range instances {
+		if _, seen := ids[inst]; seen {
+			continue // several series for one target, e.g. a relabel in flight
+		}
+		ids[inst] = idHash(inst)[:idLen]
+		count[ids[inst]]++
+	}
+	for inst, id := range ids {
+		if count[id] > 1 {
+			ids[inst] = idHash(inst)
+		}
+	}
+	return ids
+}
+
+// instanceFor resolves a page id against the fleet's instances. A full
+// instance label is accepted too, so links from v0.1.0 keep working. It
+// returns "" when nothing matches.
+func instanceFor(id string, instances []string) string {
+	ids := pageIDs(instances)
+	for inst, pid := range ids {
+		if pid == id {
+			return inst
+		}
+	}
+	if _, ok := ids[id]; ok {
+		return id
+	}
+	return ""
+}
 
 // normalizeSuffix turns a configured host suffix into ".domain" form, or ""
 // when none is set.
@@ -47,15 +96,13 @@ func trimSuffix(h, suffix string) string {
 	return h
 }
 
-// idCandidates lists an instance's possible page ids, shortest first: the
-// host without port or suffix, then with its port, then the full label.
-func idCandidates(inst, suffix string) [3]string {
+// shortName is the name shown for a host that reports no nodename: its
+// instance label without a numeric port or the host suffix.
+func shortName(inst, suffix string) string {
 	if host, port, err := net.SplitHostPort(inst); err == nil && host != "" && allDigits(port) {
-		short := trimSuffix(host, suffix)
-		return [3]string{short, net.JoinHostPort(short, port), inst}
+		inst = host
 	}
-	short := trimSuffix(inst, suffix)
-	return [3]string{short, short, inst}
+	return trimSuffix(inst, suffix)
 }
 
 func allDigits(s string) bool {
@@ -68,55 +115,4 @@ func allDigits(s string) bool {
 		}
 	}
 	return true
-}
-
-// pageIDs maps each instance to its page id: the shortest candidate (see
-// idCandidates) that is unambiguous. An id is ambiguous when another
-// instance has the same id, or when it equals another instance's full
-// label; ambiguous ids step to their next candidate until none remain.
-// Full labels are unique, so this ends, and every id is unique and never
-// another host's label. Two exporters on one host ("box1.example.net:9100"
-// and ":9200") thus get "box1:9100" and "box1:9200", keeping the domain out.
-func pageIDs(instances []string, suffix string) map[string]string {
-	cands := make(map[string][3]string, len(instances))
-	level := make(map[string]int, len(instances))
-	for _, inst := range instances {
-		cands[inst] = idCandidates(inst, suffix) // repeats collapse: one host per label
-	}
-	for {
-		ids := make(map[string]string, len(cands))
-		owners := map[string]int{}
-		for inst, c := range cands {
-			ids[inst] = c[level[inst]]
-			owners[ids[inst]]++
-		}
-		changed := false
-		for inst, id := range ids {
-			_, isLabel := cands[id]
-			if level[inst] < 2 && (owners[id] > 1 || (id != inst && isLabel)) {
-				level[inst]++
-				changed = true
-			}
-		}
-		if !changed {
-			return ids
-		}
-	}
-}
-
-// instanceFor resolves a page id against the fleet's instances: by page id
-// first, then by full label, so links from before ids were shortened keep
-// working. The two cannot disagree: an id equal to another instance's label
-// is never assigned. It returns "" when nothing matches.
-func instanceFor(id string, instances []string, suffix string) string {
-	ids := pageIDs(instances, suffix)
-	for inst, pid := range ids {
-		if pid == id {
-			return inst
-		}
-	}
-	if _, ok := ids[id]; ok {
-		return id
-	}
-	return ""
 }

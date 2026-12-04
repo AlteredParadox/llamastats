@@ -646,8 +646,9 @@ async function fetchData() {
         if (gen !== fetchGen) return;
 
         document.getElementById("loading").style.display = "none";
-        // An offline host's nodename may be unknown; fall back to its id.
-        const name = result.info.nodename || NODE_ID;
+        // An offline host's nodename may be unknown; fall back to its
+        // short name, then its id.
+        const name = result.info.nodename || result.info.name || NODE_ID;
         document.title = name + " - Monitor";
         document.getElementById("title").textContent = name;
 

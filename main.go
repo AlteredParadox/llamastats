@@ -96,7 +96,7 @@ func main() {
 	addr := flag.String("addr", envOr("LISTEN_ADDR", ":8080"), "HTTP listen address (env LISTEN_ADDR)")
 	promURL := flag.String("prometheus", envOr("PROMETHEUS_URL", "http://localhost:9090"), "Prometheus base URL (env PROMETHEUS_URL)")
 	hosts := flag.String("allowed-hosts", os.Getenv("ALLOWED_HOSTS"), "comma-separated Host names to answer; empty accepts any (env ALLOWED_HOSTS)")
-	suffix := flag.String("host-suffix", os.Getenv("HOST_SUFFIX"), "domain dropped from instance labels in host names and URLs, e.g. example.net (env HOST_SUFFIX)")
+	suffix := flag.String("host-suffix", os.Getenv("HOST_SUFFIX"), "domain dropped from displayed host names, e.g. example.net (env HOST_SUFFIX)")
 	flag.Parse()
 
 	if *showVersion {

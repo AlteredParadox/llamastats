@@ -69,9 +69,9 @@ type Deps struct {
 	// server. Empty means any Host is accepted.
 	AllowedHosts []string
 
-	// HostSuffix is a domain (e.g. "example.net") dropped from instance
-	// labels to form page ids and URLs; ports are always dropped. Ids fall
-	// back to the full label where the short form would be ambiguous.
+	// HostSuffix is a domain (e.g. "example.net") dropped from the host
+	// names shown: reported nodenames, and the instance-label fallback for
+	// hosts that report none.
 	HostSuffix string
 
 	// Now and CacheTTL default to time.Now and 15s; tests override them.
