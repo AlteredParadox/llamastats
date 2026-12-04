@@ -1,7 +1,11 @@
 BINARY := llamastats
 # Stamped into the binary as main.version. The release workflow overrides
 # this with the tag; local builds report the git description, or "dev".
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# Tag names are untrusted: a plain `git fetch` of someone's fork auto-follows
+# their tags, and refnames may contain `$(...)` or backticks. So describe
+# only release-shaped tags, keep only version characters, and single-quote
+# -ldflags in the recipes below.
+VERSION ?= $(shell v=$$(git describe --tags --always --dirty --match 'v[0-9]*' 2>/dev/null | tr -cd 'A-Za-z0-9._+-'); echo $${v:-dev})
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: vet test cover cover-html build build-linux build-windows notices notices-check license-headers license-check sonar clean
@@ -31,15 +35,15 @@ cover-html: cover
 # matches what is linked in. The committed copy exists so a bare `go build`
 # still works.
 build: notices
-	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) .
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BINARY) .
 
 # Cross-compile for Linux amd64
 build-linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY)-linux-amd64 .
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BINARY)-linux-amd64 .
 
 # Cross-compile for Windows amd64
 build-windows:
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY).exe .
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BINARY).exe .
 
 # Regenerate the third-party notices from the modules actually linked in.
 notices:

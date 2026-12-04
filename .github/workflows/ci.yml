@@ -72,7 +72,9 @@ jobs:
         with:
           go-version-file: go.mod
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        # Pinned: @latest would run whatever was published most recently.
+        # Dependabot can't see this pin; bump it by hand.
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   # The container image builds and starts. Its own job, NOT the required
   # `check`: it repeats the Go build inside Docker and its failure modes

@@ -5,3 +5,6 @@
 /llamastats-*
 /llamastats.exe
 coverage.out
+.env*
+*.pem
+*.key
