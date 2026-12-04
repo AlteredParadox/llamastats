@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,15 +40,16 @@ const fakeTime = 1796300000.5
 //   - bravo: offline, missing from instant uname and provider labels, both
 //     recovered via last_over_time; last seen up at fakeTime-85
 //   - charlie: offline and never seen up within any lookback tier
-//   - delta: present under a stale offline IP label and an online FQDN
-//     label; dedup must keep the FQDN
+//   - delta: nodename reported by two instances, an offline IP label and
+//     an online FQDN label: both listed, by instance, flagged as a conflict
 type fakeProm struct {
 	srv      *httptest.Server
 	requests atomic.Int64
 	fail     atomic.Bool // answer every query with HTTP 500
 	failMu   sync.Mutex
-	failOnly map[string]bool // answer these exact queries with HTTP 500
-	onQuery  func()          // if set, called before answering each query
+	failOnly map[string]bool   // answer these exact queries with HTTP 500
+	onQuery  func()            // if set, called before answering each query
+	extraUp  map[string]string // extra targets for per-instance up queries only
 	mu       sync.Mutex
 	queries  []string
 }
@@ -153,13 +155,7 @@ func (f *fakeProm) answer(path, q string) any {
 			sample{lbl("10.0.0.4:9100"), "1796200000"},
 		)
 	case q == `up{job="node"}`:
-		return vector(
-			sample{lbl("alpha:9100", "provider", "ovh"), "1"},
-			sample{lbl("bravo:9100"), "0"},
-			sample{lbl("charlie:9100", "provider", "x"), "0"},
-			sample{lbl("10.0.0.4:9100", "provider", "old"), "0"},
-			sample{lbl("delta.example:9100", "provider", "new"), "1"},
-		)
+		return vector(fleetUp...)
 	case q == `node_uname_info{job="node"}`:
 		return vector(
 			sample{lbl("alpha:9100", "nodename", "alpha", "release", "6.8"), "1"},
@@ -184,11 +180,41 @@ func (f *fakeProm) answer(path, q string) any {
 	case pre("node_filesystem_avail_bytes"):
 		return vector(sample{lbl("alpha:9100", "mountpoint", "/"), "333"})
 	case pre("up{"):
-		return vector(sample{lbl("alpha:9100", "provider", "ovh"), "1"})
+		return f.instanceUp(q)
 	case pre("node_uname_info{"):
 		return vector(sample{lbl("alpha:9100", "nodename", "alpha", "release", "6.8"), "1"})
 	}
 	return vector(sample{lbl("alpha:9100"), "33.35"}, sample{lbl("delta.example:9100"), "0.25"})
+}
+
+// fleetUp is the fleet's up vector.
+var fleetUp = []sample{
+	{lbl("alpha:9100", "provider", "ovh"), "1"},
+	{lbl("bravo:9100"), "0"},
+	{lbl("charlie:9100", "provider", "x"), "0"},
+	{lbl("10.0.0.4:9100", "provider", "old"), "0"},
+	{lbl("delta.example:9100", "provider", "new"), "1"},
+}
+
+// instanceUp answers up{job="node",instance="X"} for one target.
+func (f *fakeProm) instanceUp(q string) any {
+	m := regexp.MustCompile(`instance=("(?:[^"\\]|\\.)*")`).FindStringSubmatch(q)
+	if m == nil {
+		return vector()
+	}
+	inst, err := strconv.Unquote(m[1])
+	if err != nil {
+		return vector()
+	}
+	for _, s := range fleetUp {
+		if s.metric["instance"] == inst {
+			return vector(s)
+		}
+	}
+	if v, ok := f.extraUp[inst]; ok {
+		return vector(sample{lbl(inst), v})
+	}
+	return vector()
 }
 
 // clock is a settable time source for cache tests.
@@ -244,8 +270,8 @@ func TestOverview(t *testing.T) {
 	s, _, _ := newTestServer(t)
 	out := decode(t, get(t, s.Handler(), "/api/overview"))
 
-	if out["total"] != 4.0 || out["online"] != 2.0 || out["offline"] != 2.0 {
-		t.Fatalf("totals = %v/%v/%v, want 4/2/2", out["total"], out["online"], out["offline"])
+	if out["total"] != 5.0 || out["online"] != 2.0 || out["offline"] != 3.0 {
+		t.Fatalf("totals = %v/%v/%v, want 5/2/3", out["total"], out["online"], out["offline"])
 	}
 	mons := out["monitors"].([]any)
 	byID := map[string]map[string]any{}
@@ -254,7 +280,7 @@ func TestOverview(t *testing.T) {
 		byID[mm["id"].(string)] = mm
 	}
 
-	alpha := byID["alpha"]
+	alpha := byID["alpha:9100"]
 	want := map[string]any{
 		"online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
 		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35,
@@ -266,7 +292,7 @@ func TestOverview(t *testing.T) {
 		}
 	}
 
-	bravo := byID["bravo"]
+	bravo := byID["bravo:9100"]
 	if bravo["online"] != false || bravo["provider"] != "hetzner" || bravo["offline_since"] != fakeTime-85 {
 		t.Errorf("bravo = %v", js(bravo))
 	}
@@ -282,13 +308,23 @@ func TestOverview(t *testing.T) {
 		t.Errorf("charlie.offline_since = %v (present %v), want null", v, present)
 	}
 
-	delta := byID["delta"]
-	if delta["provider"] != "new" || delta["kernel"] != "6.12" || delta["swap_pct"] != 12.2 || delta["cpu_pct"] != 0.2 {
-		t.Errorf("delta dedup kept wrong instance: %v", js(delta))
+	// Two instances report nodename "delta": both are listed, by instance,
+	// and flagged; neither hides the other.
+	live, old := byID["delta.example:9100"], byID["10.0.0.4:9100"]
+	if live["name"] != "delta" || live["online"] != true || live["conflict"] != true ||
+		live["provider"] != "new" || live["kernel"] != "6.12" || live["swap_pct"] != 12.2 || live["cpu_pct"] != 0.2 {
+		t.Errorf("live delta row = %v", js(live))
 	}
-
-	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
-		t.Errorf("node map delta -> %q", inst)
+	if old["name"] != "delta" || old["online"] != false || old["conflict"] != true || old["provider"] != "old" {
+		t.Errorf("offline delta row = %v", js(old))
+	}
+	for _, id := range []string{"alpha:9100", "bravo:9100", "charlie:9100"} {
+		if _, ok := byID[id]["conflict"]; ok {
+			t.Errorf("%s flagged as a conflict", id)
+		}
+	}
+	if alpha["name"] != "alpha" || bravo["name"] != "bravo" {
+		t.Errorf("names = %v / %v", alpha["name"], bravo["name"])
 	}
 }
 
@@ -331,7 +367,7 @@ func TestOverviewConcurrentRebuild(t *testing.T) {
 func TestDetail(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	// Cold start: no overview yet, resolved via uname.
-	out := decode(t, get(t, s.Handler(), "/api/detail/alpha/6h/1"))
+	out := decode(t, get(t, s.Handler(), "/api/detail/alpha:9100/6h/1"))
 
 	if out["period"] != "6h" || out["back"] != 1.0 {
 		t.Errorf("period/back = %v/%v", out["period"], out["back"])
@@ -407,28 +443,17 @@ func checkDetailInfo(t *testing.T, info map[string]any) {
 	}
 }
 
-func TestDetailUsesOverviewNodeMap(t *testing.T) {
-	s, f, _ := newTestServer(t)
-	h := s.Handler()
-	get(t, h, "/api/overview")
-	decode(t, get(t, h, "/api/detail/delta/7d/0"))
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, q := range f.queries {
-		if strings.Contains(q, "10.0.0.4") && !strings.HasPrefix(q, "last_over_time") && !strings.HasPrefix(q, "up{") {
-			t.Fatalf("detail queried the stale instance: %s", q)
-		}
-	}
-}
-
 func TestDetailOfflineInfo(t *testing.T) {
 	s, _, _ := newTestServer(t)
-	s.rememberNode("ghost", "ghost:9100")
-	// A known node whose every query now comes back empty (e.g. it has aged
-	// out of Prometheus): conditional info keys vanish, numbers zero out.
+	// A target that is still listed (up=0) but whose every other query
+	// comes back empty: conditional info keys vanish, numbers zero out.
 	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "query_range") {
 			_ = json.NewEncoder(w).Encode(matrix(nil))
+			return
+		}
+		if strings.HasPrefix(r.URL.Query().Get("query"), "up{") {
+			_ = json.NewEncoder(w).Encode(vector(sample{lbl("ghost:9100"), "0"}))
 			return
 		}
 		_ = json.NewEncoder(w).Encode(vector())
@@ -436,15 +461,18 @@ func TestDetailOfflineInfo(t *testing.T) {
 	t.Cleanup(empty.Close)
 	s.prom = prom.New(empty.URL, nil)
 
-	out := decode(t, get(t, s.Handler(), "/api/detail/ghost/24h/0"))
+	out := decode(t, get(t, s.Handler(), "/api/detail/ghost:9100/24h/0"))
 	info := out["info"].(map[string]any)
 	if info["online"] != false {
 		t.Errorf("online = %v", info["online"])
 	}
-	for _, k := range []string{"nodename", "kernel", "provider"} {
+	for _, k := range []string{"nodename", "kernel"} {
 		if _, ok := info[k]; ok {
 			t.Errorf("info.%s present without its source series", k)
 		}
+	}
+	if info["provider"] != "" {
+		t.Errorf("provider = %v, want empty (no label)", info["provider"])
 	}
 	if js(out["data"]) != "{}" || js(info["disks"]) != "[]" {
 		t.Errorf("data = %s disks = %s", js(out["data"]), js(info["disks"]))
@@ -458,14 +486,18 @@ func TestDetailStatus(t *testing.T) {
 	s, _, _ := newTestServer(t)
 	h := s.Handler()
 	cases := map[string]int{
-		"/api/detail/bad%20id/6h/0":                 http.StatusBadRequest,
-		"/api/detail/a%3Cb/6h/0":                    http.StatusBadRequest,
-		"/api/detail/alpha/9h/0":                    http.StatusBadRequest,
-		"/api/detail/alpha/6h/-1":                   http.StatusNotFound,
-		"/api/detail/alpha/6h/x":                    http.StatusNotFound,
-		"/api/detail/alpha/6h/99999999999999999999": http.StatusNotFound,
-		"/api/detail/nosuchnode/6h/0":               http.StatusNotFound,
-		"/api/detail/alpha/6h":                      http.StatusNotFound,
+		"/api/detail/bad%20id/6h/0":                                  http.StatusNotFound, // any sane id is looked up
+		"/api/detail/a%3Cb/6h/0":                                     http.StatusNotFound,
+		"/api/detail/alpha:9100/9h/0":                                http.StatusBadRequest,
+		"/api/detail/alpha:9100/6h/-1":                               http.StatusNotFound,
+		"/api/detail/alpha:9100/6h/x":                                http.StatusNotFound,
+		"/api/detail/alpha:9100/6h/99999999999999999999":             http.StatusNotFound,
+		"/api/detail/nosuchnode/6h/0":                                http.StatusNotFound,
+		"/api/detail/alpha:9100/6h":                                  http.StatusNotFound,
+		"/api/detail/alpha/6h/0":                                     http.StatusNotFound, // a nodename is not an id
+		"/api/detail/a%00b/6h/0":                                     http.StatusBadRequest,
+		"/api/detail/a%FFb/6h/0":                                     http.StatusBadRequest,
+		"/api/detail/" + strings.Repeat("x", maxRouteID+1) + "/6h/0": http.StatusBadRequest,
 	}
 	for path, want := range cases {
 		if got := get(t, h, path).Code; got != want {
@@ -482,7 +514,7 @@ func TestPrometheusDown(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get(headerContentType) != contentTypeJSON {
 		t.Errorf("overview with prometheus down = %d %q", rec.Code, rec.Body.String())
 	}
-	if code := get(t, s.Handler(), "/api/detail/alpha/6h/0").Code; code != http.StatusServiceUnavailable {
+	if code := get(t, s.Handler(), "/api/detail/alpha:9100/6h/0").Code; code != http.StatusServiceUnavailable {
 		t.Errorf("detail with prometheus down = %d, want 503", code)
 	}
 }
@@ -552,9 +584,6 @@ func TestOverviewOutageServesStaleSnapshot(t *testing.T) {
 	if js(stale["monitors"]) != js(good["monitors"]) || stale["total"] != good["total"] {
 		t.Error("stale reply does not carry the last good fleet")
 	}
-	if inst, ok := s.lookupNode("delta"); !ok || inst != "delta.example:9100" {
-		t.Errorf("outage cleared the node map: %q %v", inst, ok)
-	}
 
 	// The stale reply is cached like a good one: no rebuild within the TTL.
 	n := f.requests.Load()
@@ -571,20 +600,32 @@ func TestOverviewOutageServesStaleSnapshot(t *testing.T) {
 	}
 }
 
-// A cold detail request for a host seen under two instance labels uses the
-// live one, the same choice the overview makes.
-func TestDetailColdStartPrefersLiveInstance(t *testing.T) {
+// Pages are addressed by instance label, which the scrape config sets; a
+// nodename, which each host reports about itself, is not an address. Two
+// instances sharing nodename "delta" each get their own data, and "delta"
+// itself is unknown, at the cost of one query.
+func TestDetailRoutesByInstance(t *testing.T) {
 	s, f, _ := newTestServer(t)
-	decode(t, get(t, s.Handler(), "/api/detail/delta/6h/0"))
-	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
-		t.Errorf("cold start resolved delta to %q", inst)
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, q := range f.queries {
-		if strings.Contains(q, `"10.0.0.4:9100"`) {
-			t.Fatalf("detail queried the stale instance: %s", q)
+	h := s.Handler()
+	for inst, other := range map[string]string{"delta.example:9100": "10.0.0.4", "10.0.0.4:9100": "delta.example"} {
+		f.mu.Lock()
+		f.queries = nil
+		f.mu.Unlock()
+		decode(t, get(t, h, "/api/detail/"+inst+"/6h/0"))
+		f.mu.Lock()
+		for _, q := range f.queries {
+			if strings.Contains(q, other) {
+				t.Errorf("%s: queried the other instance: %s", inst, q)
+			}
 		}
+		f.mu.Unlock()
+	}
+	n := f.requests.Load()
+	if code := get(t, h, "/api/detail/delta/6h/0").Code; code != http.StatusNotFound {
+		t.Errorf("nodename as id = %d, want 404", code)
+	}
+	if got := f.requests.Load() - n; got != 1 {
+		t.Errorf("unknown id cost %d queries, want 1", got)
 	}
 }
 
@@ -607,49 +648,32 @@ func TestPagesNeverAssignMarkup(t *testing.T) {
 	}
 }
 
-// If the liveness lookup fails on a cold start, the target can't be chosen:
-// reply 503 and cache nothing, so the next request (with up back) resolves
-// correctly without needing an overview build in between.
-func TestDetailColdStartUpFailureIsRetryable(t *testing.T) {
+// If the existence check fails, Prometheus is unreachable: 503, and the
+// next request (with Prometheus back) works; nothing is remembered.
+func TestDetailCheckFailureIsRetryable(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	h := s.Handler()
-	f.failQuery(`up{job="node"}`, true)
-	if code := get(t, h, "/api/detail/delta/6h/0").Code; code != http.StatusServiceUnavailable {
-		t.Errorf("status with up failing = %d, want 503", code)
+	check := `up{job="node",instance="alpha:9100"}`
+	f.failQuery(check, true)
+	if code := get(t, h, "/api/detail/alpha:9100/6h/0").Code; code != http.StatusServiceUnavailable {
+		t.Errorf("status with the check failing = %d, want 503", code)
 	}
-	if inst, ok := s.lookupNode("delta"); ok {
-		t.Fatalf("cached %q from an incomplete lookup", inst)
-	}
-	f.failQuery(`up{job="node"}`, false)
-	decode(t, get(t, h, "/api/detail/delta/6h/0"))
-	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
-		t.Errorf("after recovery delta -> %q", inst)
-	}
+	f.failQuery(check, false)
+	decode(t, get(t, h, "/api/detail/alpha:9100/6h/0"))
 }
 
-// The overview lists a host without node_uname_info under its instance
-// label; that id must work in the detail API, warm or cold.
+// Ids are instance labels, which Prometheus does not constrain: escaped
+// forms, and labels outside any nodename character set, all work.
 func TestDetailAcceptsInstanceIDs(t *testing.T) {
-	for _, path := range []string{"/api/detail/charlie:9100/6h/0", "/api/detail/charlie%3A9100/6h/0"} {
-		s, _, _ := newTestServer(t) // cold
-		decode(t, get(t, s.Handler(), path))
-		if inst, _ := s.lookupNode("charlie:9100"); inst != "charlie:9100" {
-			t.Errorf("%s cold: resolved to %q", path, inst)
-		}
-		s2, _, _ := newTestServer(t) // warm, via the overview's node map
-		h := s2.Handler()
-		get(t, h, "/api/overview")
+	s, f, _ := newTestServer(t)
+	f.extraUp = map[string]string{"prod/web01": "1", "web 02": "0"}
+	h := s.Handler()
+	for _, path := range []string{"/api/detail/charlie:9100/6h/0", "/api/detail/charlie%3A9100/6h/0",
+		"/api/detail/prod%2Fweb01/6h/0", "/api/detail/web%2002/6h/0"} {
 		decode(t, get(t, h, path))
 	}
-}
-
-// Between two online instances of one host, the most recent scrape wins.
-func TestDedupePrefersNewestScrape(t *testing.T) {
-	up := map[string]float64{"a:1": 1, "b:1": 1, "c:1": 0}
-	ts := map[string]float64{"a:1": 100, "b:1": 200, "c:1": 300}
-	uname := map[string]unameInfo{"a:1": {nodename: "h"}, "b:1": {nodename: "h"}, "c:1": {nodename: "h"}}
-	if got := dedupeByNodename(up, ts, uname); len(got) != 1 || got[0] != "b:1" {
-		t.Errorf("dedupe = %v, want [b:1]", got)
+	if code := get(t, h, "/monitor/prod%2Fweb01").Code; code != http.StatusOK {
+		t.Errorf("page = %d", code)
 	}
 }
 
@@ -658,31 +682,10 @@ func TestDedupePrefersNewestScrape(t *testing.T) {
 func TestDetailWarmOutage(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	h := s.Handler()
-	get(t, h, "/api/overview") // primes the node map
-	decode(t, get(t, h, "/api/detail/alpha/6h/0"))
+	decode(t, get(t, h, "/api/detail/alpha:9100/6h/0"))
 	f.fail.Store(true)
-	if code := get(t, h, "/api/detail/alpha/6h/0").Code; code != http.StatusServiceUnavailable {
+	if code := get(t, h, "/api/detail/alpha:9100/6h/0").Code; code != http.StatusServiceUnavailable {
 		t.Errorf("warm detail during outage = %d, want 503", code)
-	}
-}
-
-// A cached mapping is trusted for nodeMapTTL; after that a detail request
-// re-resolves on its own, so a detail-only viewer follows a relabel.
-func TestNodeMapExpires(t *testing.T) {
-	s, _, c := newTestServer(t)
-	h := s.Handler()
-	s.rememberNode("delta", "10.0.0.4:9100") // the old, pre-relabel target
-	decode(t, get(t, h, "/api/detail/delta/6h/0"))
-	if inst, _ := s.lookupNode("delta"); inst != "10.0.0.4:9100" {
-		t.Fatalf("fresh mapping not used: %q", inst)
-	}
-	c.add(nodeMapTTL)
-	if _, ok := s.lookupNode("delta"); ok {
-		t.Fatal("mapping still trusted after nodeMapTTL")
-	}
-	decode(t, get(t, h, "/api/detail/delta/6h/0"))
-	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
-		t.Errorf("after expiry delta -> %q, want the live instance", inst)
 	}
 }
 
@@ -705,51 +708,20 @@ func TestOverviewCacheTTLStartsAfterRebuild(t *testing.T) {
 	}
 }
 
-// An offline node's uname drops out of instant queries. Once its mapping
-// expires, a detail-only viewer must still resolve it (via last_over_time),
-// as the overview does, rather than get a 404 mid-outage.
-func TestDetailOfflineNodeAfterMappingExpiry(t *testing.T) {
-	s, _, c := newTestServer(t)
-	h := s.Handler()
-	get(t, h, "/api/overview")
-	decode(t, get(t, h, "/api/detail/bravo/6h/0"))
-	c.add(3 * time.Minute)
-	decode(t, get(t, h, "/api/detail/bravo/6h/0"))
-	if inst, _ := s.lookupNode("bravo"); inst != "bravo:9100" {
-		t.Errorf("bravo -> %q", inst)
-	}
-
-	// Cold, too; and a failed recovery query is an outage, not "not found".
-	s2, _, _ := newTestServer(t)
-	decode(t, get(t, s2.Handler(), "/api/detail/bravo/6h/0"))
-
-	s3, f3, _ := newTestServer(t)
-	f3.failQuery(`last_over_time(node_uname_info{job="node",instance="bravo:9100"}[30d])`, true)
-	if code := get(t, s3.Handler(), "/api/detail/bravo/6h/0").Code; code != http.StatusServiceUnavailable {
-		t.Errorf("failed recovery = %d, want 503", code)
-	}
-}
-
-// A live node resolves without touching offline-history recovery, so a
-// failing history query for an unrelated offline target can't take a
-// healthy node's detail link down; the offline node itself gets a 503.
-func TestDetailLiveNodeIgnoresOfflineRecoveryFailure(t *testing.T) {
+// An offline host's detail page needs no history lookups to be found, so
+// a failing history query affects nobody's routing.
+func TestDetailOfflineHostNeedsNoHistory(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	h := s.Handler()
 	f.failQuery(`last_over_time(node_uname_info{job="node",instance="bravo:9100"}[30d])`, true)
-	decode(t, get(t, h, "/api/detail/alpha/6h/0"))
-	decode(t, get(t, h, "/api/detail/delta/6h/0"))
-	if inst, _ := s.lookupNode("delta"); inst != "delta.example:9100" {
-		t.Errorf("delta -> %q", inst)
+	for _, id := range []string{"bravo:9100", "alpha:9100", "delta.example:9100"} {
+		decode(t, get(t, h, "/api/detail/"+id+"/6h/0"))
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, q := range f.queries {
 		if strings.HasPrefix(q, "last_over_time") {
-			t.Errorf("live lookups ran offline recovery: %s", q)
+			t.Errorf("detail ran a history lookup: %s", q)
 		}
-	}
-	f.mu.Unlock()
-	if code := get(t, h, "/api/detail/bravo/6h/0").Code; code != http.StatusServiceUnavailable {
-		t.Errorf("offline node with failing recovery = %d, want 503", code)
 	}
 }

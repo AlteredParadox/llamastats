@@ -13,8 +13,13 @@ standard library only, single static binary with the web UI embedded.
 - **Per-disk breakdown**: device, mountpoint, usage bar and capacity per filesystem
 - **Offline detection**: red-highlighted rows with "offline since" timestamps
   and live downtime counters
-- **Relabel-safe**: a host seen under two instance labels (e.g. IP → FQDN) is
-  shown once, preferring the live series
+- **Hosts can't impersonate each other**: detail pages are addressed by the
+  Prometheus `instance` label (`/monitor/web01.example:9100`), which your
+  scrape config sets, not by the nodename each host reports about itself.
+  The overview shows the nodename; if two instances report the same one,
+  both are listed with their instance label and a ⚠ marker. During a
+  relabel (e.g. IP → FQDN) a host can briefly appear twice this way, until
+  Prometheus marks the old series stale
 - **Live updates**: overview refreshes every 20s, detail pages every 30s
 - **Dark/light mode** following `prefers-color-scheme`
 - **Color-coded thresholds** for CPU, RAM, Swap, Disk, IOwait and Steal
