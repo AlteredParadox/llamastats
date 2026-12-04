@@ -37,7 +37,7 @@ func TestEnvOr(t *testing.T) {
 
 // The binary embeds and serves its own license (AGPL §13).
 func TestServerServesEmbeddedLicense(t *testing.T) {
-	srv := newHTTPServer(":0", "http://127.0.0.1:1", nil, slog.New(slog.DiscardHandler))
+	srv := newHTTPServer(":0", "http://127.0.0.1:1", nil, "", slog.New(slog.DiscardHandler))
 	if srv.ReadHeaderTimeout == 0 {
 		t.Error("ReadHeaderTimeout unset")
 	}

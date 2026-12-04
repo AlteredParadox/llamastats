@@ -49,7 +49,7 @@ type fakeProm struct {
 	failMu   sync.Mutex
 	failOnly map[string]bool   // answer these exact queries with HTTP 500
 	onQuery  func()            // if set, called before answering each query
-	extraUp  map[string]string // extra targets for per-instance up queries only
+	extraUp  map[string]string // extra node targets, listed by up only
 	mu       sync.Mutex
 	queries  []string
 }
@@ -155,7 +155,11 @@ func (f *fakeProm) answer(path, q string) any {
 			sample{lbl("10.0.0.4:9100"), "1796200000"},
 		)
 	case q == `up{job="node"}`:
-		return vector(fleetUp...)
+		all := append([]sample{}, fleetUp...)
+		for inst, v := range f.extraUp {
+			all = append(all, sample{lbl(inst), v})
+		}
+		return vector(all...)
 	case q == `node_uname_info{job="node"}`:
 		return vector(
 			sample{lbl("alpha:9100", "nodename", "alpha", "release", "6.8"), "1"},
@@ -278,34 +282,38 @@ func TestOverview(t *testing.T) {
 		mm := mon.(map[string]any)
 		byID[mm["id"].(string)] = mm
 	}
-	expectFields(t, "alpha", byID["alpha:9100"], map[string]any{
+	expectFields(t, "alpha", byID["alpha"], map[string]any{
 		"name": "alpha", "online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
 		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35,
 		"last_scrape": 1796299990.0, // timestamp(up), not the evaluation time
 	})
-	expectFields(t, "bravo", byID["bravo:9100"], map[string]any{
+	expectFields(t, "bravo", byID["bravo"], map[string]any{
 		"name": "bravo", "online": false, "provider": "hetzner", "offline_since": fakeTime - 85,
 	})
-	if _, ok := byID["bravo:9100"]["kernel"]; ok {
+	if _, ok := byID["bravo"]["kernel"]; ok {
 		t.Error("offline monitor must not carry online-only keys")
 	}
-	charlie, ok := byID["charlie:9100"]
+	charlie, ok := byID["charlie"]
 	if !ok {
 		t.Fatalf("charlie missing: %v", js(byID))
+	}
+	if charlie["name"] != "charlie" {
+		t.Errorf("charlie.name = %v, want its page id (no uname to name it)", charlie["name"])
 	}
 	if v, present := charlie["offline_since"]; !present || v != nil {
 		t.Errorf("charlie.offline_since = %v (present %v), want null", v, present)
 	}
 
-	// Two instances report nodename "delta": both are listed, by instance,
-	// and flagged; neither hides the other.
-	expectFields(t, "live delta", byID["delta.example:9100"], map[string]any{
+	// Rows are keyed by page id: the instance label without its port.
+	// Two instances report nodename "delta": both are listed, by their
+	// own ids, and flagged; neither hides the other.
+	expectFields(t, "live delta", byID["delta.example"], map[string]any{
 		"name": "delta", "online": true, "conflict": true, "provider": "new", "kernel": "6.12", "swap_pct": 12.2, "cpu_pct": 0.2,
 	})
-	expectFields(t, "offline delta", byID["10.0.0.4:9100"], map[string]any{
+	expectFields(t, "offline delta", byID["10.0.0.4"], map[string]any{
 		"name": "delta", "online": false, "conflict": true, "provider": "old",
 	})
-	for _, id := range []string{"alpha:9100", "bravo:9100", "charlie:9100"} {
+	for _, id := range []string{"alpha", "bravo", "charlie"} {
 		if _, ok := byID[id]["conflict"]; ok {
 			t.Errorf("%s flagged as a conflict", id)
 		}
@@ -360,7 +368,7 @@ func TestOverviewConcurrentRebuild(t *testing.T) {
 
 func TestDetail(t *testing.T) {
 	s, f, _ := newTestServer(t)
-	// Cold start: no overview yet, resolved via uname.
+	// Cold start: no overview yet; the full instance label still works.
 	out := decode(t, get(t, s.Handler(), "/api/detail/alpha:9100/6h/1"))
 
 	if out["period"] != "6h" || out["back"] != 1.0 {
@@ -488,7 +496,7 @@ func TestDetailStatus(t *testing.T) {
 		"/api/detail/alpha:9100/6h/99999999999999999999":             http.StatusNotFound,
 		"/api/detail/nosuchnode/6h/0":                                http.StatusNotFound,
 		"/api/detail/alpha:9100/6h":                                  http.StatusNotFound,
-		"/api/detail/alpha/6h/0":                                     http.StatusNotFound, // a nodename is not an id
+		"/api/detail/delta/6h/0":                                     http.StatusNotFound, // a nodename is not an id
 		"/api/detail/a%00b/6h/0":                                     http.StatusBadRequest,
 		"/api/detail/a%FFb/6h/0":                                     http.StatusBadRequest,
 		"/api/detail/" + strings.Repeat("x", maxRouteID+1) + "/6h/0": http.StatusBadRequest,
@@ -642,12 +650,12 @@ func TestPagesNeverAssignMarkup(t *testing.T) {
 	}
 }
 
-// If the existence check fails, Prometheus is unreachable: 503, and the
+// If the id lookup fails, Prometheus is unreachable: 503, and the
 // next request (with Prometheus back) works; nothing is remembered.
 func TestDetailCheckFailureIsRetryable(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	h := s.Handler()
-	check := `up{job="node",instance="alpha:9100"}`
+	check := `up{job="node"}`
 	f.failQuery(check, true)
 	if code := get(t, h, "/api/detail/alpha:9100/6h/0").Code; code != http.StatusServiceUnavailable {
 		t.Errorf("status with the check failing = %d, want 503", code)
@@ -718,4 +726,96 @@ func TestDetailOfflineHostNeedsNoHistory(t *testing.T) {
 			t.Errorf("detail ran a history lookup: %s", q)
 		}
 	}
+}
+
+func TestPageIDs(t *testing.T) {
+	cases := []struct {
+		suffix string
+		insts  []string
+		want   map[string]string
+	}{
+		{"", []string{"a:9100", "b.example.net:9100", "10.0.0.1:9100", "[2001:db8::1]:9100", "prod/web01"},
+			map[string]string{"a:9100": "a", "b.example.net:9100": "b.example.net", "10.0.0.1:9100": "10.0.0.1",
+				"[2001:db8::1]:9100": "2001:db8::1", "prod/web01": "prod/web01"}},
+		{".example.net", []string{"b.example.net:9100", "c.EXAMPLE.NET", "example.net:9100", "d.other:9100", "x:http"},
+			map[string]string{"b.example.net:9100": "b", "c.EXAMPLE.NET": "c", "example.net:9100": "example.net",
+				"d.other:9100": "d.other", "x:http": "x:http"}},
+		// Shared short forms fall back to full labels, for both hosts.
+		{"", []string{"a:9100", "a:9200", "b:9100"},
+			map[string]string{"a:9100": "a:9100", "a:9200": "a:9200", "b:9100": "b"}},
+		{".x", []string{"a.x:9100", "a:9100"}, map[string]string{"a.x:9100": "a.x:9100", "a:9100": "a:9100"}},
+		// Several up series for one target still give one host.
+		{"", []string{"a:9100", "a:9100"}, map[string]string{"a:9100": "a"}},
+		// A short form equal to another host's full label is not used.
+		{".x", []string{"h:1", "h:1.x"}, map[string]string{"h:1": "h", "h:1.x": "h:1.x"}},
+	}
+	for _, c := range cases {
+		got := pageIDs(c.insts, normalizeSuffix(c.suffix))
+		if js(got) != js(c.want) {
+			t.Errorf("pageIDs(%q, %v) = %s, want %s", c.suffix, c.insts, js(got), js(c.want))
+		}
+		for inst, id := range c.want {
+			if r := instanceFor(id, c.insts, normalizeSuffix(c.suffix)); r != inst {
+				t.Errorf("instanceFor(%q) = %q, want %q", id, r, inst)
+			}
+			if r := instanceFor(inst, c.insts, normalizeSuffix(c.suffix)); r != inst {
+				t.Errorf("full label %q resolves to %q", inst, r)
+			}
+		}
+	}
+	for in, want := range map[string]string{"": "", " . ": "", "example.net": ".example.net", ".example.net.": ".example.net"} {
+		if got := normalizeSuffix(in); got != want {
+			t.Errorf("normalizeSuffix(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// With HOST_SUFFIX set, the domain leaves the overview and the URLs: the
+// short id addresses the host, and the full label still works for links
+// made before ids were shortened.
+func TestHostSuffix(t *testing.T) {
+	f := newFakeProm(t)
+	s := New(Deps{Prom: f.client(), HostSuffix: "example"})
+	h := s.Handler()
+	out := decode(t, get(t, h, "/api/overview"))
+	ids := map[string]bool{}
+	for _, mon := range out["monitors"].([]any) {
+		ids[mon.(map[string]any)["id"].(string)] = true
+	}
+	if !ids["delta"] || ids["delta.example"] || ids["delta.example:9100"] {
+		t.Errorf("ids = %v, want delta.example:9100 shown as delta", ids)
+	}
+	if strings.Contains(get(t, h, "/api/overview").Body.String(), ".example") {
+		t.Error("overview still carries the suffix")
+	}
+	for _, id := range []string{"delta", "delta.example:9100"} {
+		f.mu.Lock()
+		f.queries = nil
+		f.mu.Unlock()
+		decode(t, get(t, h, "/api/detail/"+id+"/6h/0"))
+		f.mu.Lock()
+		hit := false
+		for _, q := range f.queries {
+			hit = hit || strings.Contains(q, `instance="delta.example:9100"`)
+		}
+		f.mu.Unlock()
+		if !hit {
+			t.Errorf("%s did not resolve to delta.example:9100", id)
+		}
+	}
+	if code := get(t, h, "/api/detail/delta.example/6h/0").Code; code != http.StatusNotFound {
+		t.Errorf("half-shortened id = %d, want 404", code)
+	}
+}
+
+// Two targets on one host differ only by port: neither gets the bare
+// host name, so neither can be mistaken for the other.
+func TestDetailAmbiguousShortID(t *testing.T) {
+	s, f, _ := newTestServer(t)
+	f.extraUp = map[string]string{"alpha:9200": "1"}
+	h := s.Handler()
+	if code := get(t, h, "/api/detail/alpha/6h/0").Code; code != http.StatusNotFound {
+		t.Errorf("ambiguous short id = %d, want 404", code)
+	}
+	decode(t, get(t, h, "/api/detail/alpha:9200/6h/0"))
 }
