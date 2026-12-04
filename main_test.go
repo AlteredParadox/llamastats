@@ -56,9 +56,11 @@ func TestServerServesEmbeddedLicense(t *testing.T) {
 // The startup log must not print a password embedded in PROMETHEUS_URL.
 func TestRedactURL(t *testing.T) {
 	cases := map[string]string{
-		"http://localhost:9090":                   "http://localhost:9090",
-		"https://user:s3cret@prom.example:9090/x": "https://user:xxxxx@prom.example:9090/x",
-		"http://[::1:9090":                        "(unparseable URL)",
+		"http://localhost:9090":                    "http://localhost:9090",
+		"https://user:s3cret@prom.example:9090/x":  "https://prom.example:9090",
+		"http://prom.example/s3cret/?token=s3cret": "http://prom.example",
+		"http://[::1:9090":                         "(unparseable URL)",
+		"s3cret":                                   "(unparseable URL)",
 	}
 	for in, want := range cases {
 		if got := redactURL(in); got != want {

@@ -89,10 +89,13 @@ systemctl enable --now llamastats
 
 Run it behind a reverse proxy (Caddy, nginx) for TLS. llamastats has no login
 of its own, so restrict access at the proxy or network if the dashboard
-shouldn't be public, and set `ALLOWED_HOSTS` (see [Flags](#flags)).
+shouldn't be public, and set `ALLOWED_HOSTS` (see [Flags](#flags)). The proxy
+must pass the visitor's `Host` through: nginx sends the upstream's name by
+default, so add `proxy_set_header Host $host;` (Caddy passes it already).
 
 The Prometheus client follows redirects only within the configured
-Prometheus origin, and a password in `PROMETHEUS_URL` is masked in the logs.
+Prometheus origin. Logs show only the origin of `PROMETHEUS_URL`, never
+credentials, paths or query strings from it or from a redirect.
 
 ### Docker
 

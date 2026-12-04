@@ -59,14 +59,15 @@ func splitList(s string) []string {
 	return out
 }
 
-// redactURL hides any password in a URL before it is logged. A URL that
-// does not parse is not logged at all, since it may still hold a secret.
+// redactURL reduces a URL to its origin (scheme://host:port) for logging:
+// userinfo, path and query may all hold credentials. A URL that does not
+// parse is not logged at all, since it may still hold a secret.
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return "(unparseable URL)"
 	}
-	return u.Redacted()
+	return u.Scheme + "://" + u.Host
 }
 
 // newHTTPServer wires the dashboard to a Prometheus server.
