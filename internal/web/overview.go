@@ -126,6 +126,8 @@ type onlineMonitor struct {
 	DiskRead   float64 `json:"disk_read"`
 	DiskWrite  float64 `json:"disk_write"`
 	LastScrape float64 `json:"last_scrape"`
+	// Conflict: another host reports the same nodename (see sharedNames).
+	Conflict bool `json:"conflict,omitempty"`
 }
 
 type offlineMonitor struct {
@@ -136,6 +138,7 @@ type offlineMonitor struct {
 	// OfflineSince is the last time the node was seen up, or null when it
 	// has been down for longer than the longest lookback tier.
 	OfflineSince *float64 `json:"offline_since"`
+	Conflict     bool     `json:"conflict,omitempty"`
 }
 
 type unameInfo struct{ nodename, kernel string }
@@ -261,11 +264,11 @@ func (s *Server) recoverOffline(ctx context.Context, f *fleet) {
 	}
 }
 
-func (f *fleet) online(inst string) onlineMonitor {
+func (f *fleet) online(inst string, conflict bool) onlineMonitor {
 	v := func(k string) float64 { return orZero(f.num[k][inst]) }
 	info := f.unameOf(inst)
 	return onlineMonitor{
-		ID: info.nodename, Name: info.nodename, Online: true,
+		ID: inst, Name: info.nodename, Online: true, Conflict: conflict,
 		Provider:   f.provider[inst],
 		Kernel:     info.kernel,
 		CPUModel:   f.cpuModel[inst],
@@ -309,75 +312,51 @@ func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
 	}
 	f := parseFleet(raw)
 	s.recoverOffline(ctx, f)
-	instances := dedupeByNodename(f.up, f.scrapeTS, f.uname)
+	shared := sharedNames(f)
 
+	instances := make([]string, 0, len(f.up))
 	var offline []string
-	for _, inst := range instances {
-		if f.up[inst] != 1 {
+	for inst, v := range f.up {
+		instances = append(instances, inst)
+		if v != 1 {
 			offline = append(offline, inst)
 		}
 	}
+	sort.Strings(instances)
 	since := prom.Parallel(offline, func(inst string) *float64 { return s.offlineSince(ctx, inst) })
 
-	nodeMap := make(map[string]string, len(instances))
 	resp := overviewResponse{Monitors: make([]any, 0, len(instances))}
 	for _, inst := range instances {
 		name := f.unameOf(inst).nodename
-		nodeMap[name] = inst
 		if f.up[inst] == 1 {
 			resp.Online++
-			resp.Monitors = append(resp.Monitors, f.online(inst))
+			resp.Monitors = append(resp.Monitors, f.online(inst, shared[name]))
 			continue
 		}
 		resp.Offline++
 		resp.Monitors = append(resp.Monitors, offlineMonitor{
-			ID: name, Name: name, Provider: f.provider[inst], OfflineSince: since[inst],
+			ID: inst, Name: name, Provider: f.provider[inst], OfflineSince: since[inst], Conflict: shared[name],
 		})
 	}
 	resp.Total = len(resp.Monitors)
-	s.replaceNodeMap(nodeMap)
 	return resp, nil
 }
 
-// dedupeByNodename keeps one instance per host. The same host can appear
-// under several instance labels during a relabel (e.g. IP -> FQDN) while the
-// stale series are still inside Prometheus's staleness window; prefer the
-// online one, then the most recent scrape. Returns instances sorted.
-func dedupeByNodename(upMap, scrapeTS map[string]float64, uname map[string]unameInfo) []string {
-	all := make([]string, 0, len(upMap))
-	for inst := range upMap {
-		all = append(all, inst)
+// sharedNames reports the nodenames more than one instance reports. Every
+// host is listed and linked by its instance label, so a shared name hides
+// nothing; it is only flagged, since a host can claim any nodename.
+func sharedNames(f *fleet) map[string]bool {
+	count := map[string]int{}
+	for inst := range f.up {
+		count[f.unameOf(inst).nodename]++
 	}
-	sort.Strings(all) // deterministic tie-breaks
-
-	type pick struct {
-		inst   string
-		online bool
-		ts     float64
-	}
-	better := func(a, b pick) bool {
-		if a.online != b.online {
-			return a.online
-		}
-		return a.ts > b.ts
-	}
-	best := map[string]pick{}
-	for _, inst := range all {
-		node := inst
-		if u, ok := uname[inst]; ok {
-			node = u.nodename
-		}
-		p := pick{inst: inst, online: upMap[inst] == 1, ts: scrapeTS[inst]}
-		if cur, ok := best[node]; !ok || better(p, cur) {
-			best[node] = p
+	shared := map[string]bool{}
+	for name, n := range count {
+		if n > 1 {
+			shared[name] = true
 		}
 	}
-	out := make([]string, 0, len(best))
-	for _, p := range best {
-		out = append(out, p.inst)
-	}
-	sort.Strings(out)
-	return out
+	return shared
 }
 
 // offlineSince finds the last timestamp at which inst reported up, or nil.

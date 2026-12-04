@@ -72,7 +72,7 @@ func TestNoAllowlistAcceptsAnyHost(t *testing.T) {
 func TestAPINoStore(t *testing.T) {
 	s, _, _ := newTestServer(t)
 	h := s.Handler()
-	for _, path := range []string{"/api/overview", "/api/detail/alpha/6h/0", "/api/detail/nosuchnode/6h/0", "/api/detail/a%3Cb/6h/0"} {
+	for _, path := range []string{"/api/overview", "/api/detail/alpha:9100/6h/0", "/api/detail/nosuchnode/6h/0", "/api/detail/a%3Cb/6h/0"} {
 		if got := get(t, h, path).Header().Get("Cache-Control"); got != "no-store" {
 			t.Errorf("%s: Cache-Control %q", path, got)
 		}
@@ -87,10 +87,10 @@ func TestDetailBackCap(t *testing.T) {
 	s, _, _ := newTestServer(t)
 	h := s.Handler()
 	for path, want := range map[string]int{
-		"/api/detail/alpha/1y/20":    http.StatusOK,
-		"/api/detail/alpha/1y/21":    http.StatusNotFound,
-		"/api/detail/alpha/6h/29200": http.StatusOK,
-		"/api/detail/alpha/6h/29201": http.StatusNotFound,
+		"/api/detail/alpha:9100/1y/20":    http.StatusOK,
+		"/api/detail/alpha:9100/1y/21":    http.StatusNotFound,
+		"/api/detail/alpha:9100/6h/29200": http.StatusOK,
+		"/api/detail/alpha:9100/6h/29201": http.StatusNotFound,
 	} {
 		if got := get(t, h, path).Code; got != want {
 			t.Errorf("%s: status %d, want %d", path, got, want)

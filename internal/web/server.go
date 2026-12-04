@@ -47,12 +47,6 @@ const (
 	// defaultCacheTTL is how long a built overview is reused. The overview
 	// fans out ~20 queries across the whole fleet, and the page polls it.
 	defaultCacheTTL = 15 * time.Second
-
-	// nodeMapTTL bounds how long a nodename -> instance mapping is trusted
-	// without an overview rebuild. Detail pages never rebuild the overview,
-	// so without expiry a detail-only viewer would follow a relabelled host's
-	// old instance forever.
-	nodeMapTTL = 2 * time.Minute
 )
 
 // Deps are the server's collaborators, injected by main (and by tests).
@@ -107,12 +101,6 @@ type Server struct {
 	// lastGood is the most recent successful overview and when it was built.
 	lastGood   *overviewResponse
 	lastGoodAt time.Time
-
-	// nodeMap maps a nodename (the id in page URLs) to its Prometheus
-	// instance label. Replaced on every overview build; filled lazily by
-	// the detail API on a cold start.
-	nodeMu  sync.RWMutex
-	nodeMap map[string]nodeEntry
 }
 
 // New builds a Server from its dependencies.
@@ -125,7 +113,6 @@ func New(d Deps) *Server {
 		thirdParty: d.ThirdPartyLicenses,
 		now:        d.Now,
 		cacheTTL:   d.CacheTTL,
-		nodeMap:    map[string]nodeEntry{},
 	}
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
@@ -230,41 +217,6 @@ func servePage(body []byte) http.Handler {
 func writeJSON(w http.ResponseWriter, body []byte) {
 	w.Header().Set(headerContentType, contentTypeJSON)
 	_, _ = w.Write(body)
-}
-
-// nodeEntry is a resolved instance and when it was resolved.
-type nodeEntry struct {
-	inst string
-	at   time.Time
-}
-
-// lookupNode returns the instance for a nodename if it was resolved within
-// nodeMapTTL.
-func (s *Server) lookupNode(node string) (string, bool) {
-	s.nodeMu.RLock()
-	defer s.nodeMu.RUnlock()
-	e, ok := s.nodeMap[node]
-	if !ok || s.now().Sub(e.at) >= nodeMapTTL {
-		return "", false
-	}
-	return e.inst, true
-}
-
-func (s *Server) rememberNode(node, inst string) {
-	s.nodeMu.Lock()
-	defer s.nodeMu.Unlock()
-	s.nodeMap[node] = nodeEntry{inst: inst, at: s.now()}
-}
-
-func (s *Server) replaceNodeMap(m map[string]string) {
-	now := s.now()
-	fresh := make(map[string]nodeEntry, len(m))
-	for node, inst := range m {
-		fresh[node] = nodeEntry{inst: inst, at: now}
-	}
-	s.nodeMu.Lock()
-	defer s.nodeMu.Unlock()
-	s.nodeMap = fresh
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {

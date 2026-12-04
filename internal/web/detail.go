@@ -25,6 +25,8 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"unicode"
+	"unicode/utf8"
 
 	"llamastats/internal/prom"
 )
@@ -48,20 +50,35 @@ var periodConfig = map[string]struct{ seconds, step int }{
 // stats arrays; the page indexes into rows by position.
 var metricOrder = []string{"cpu", "iowait", "steal", "ram", "swap", "disk", "net_rx", "net_tx", "disk_read", "disk_write"}
 
-// errNodeNotFound means no target carries the requested nodename.
+// errNodeNotFound means no node target has the requested instance label.
 var errNodeNotFound = errors.New("node not found")
 
 var (
-	// nodeIDRe admits nodenames and, for hosts without node_uname_info,
-	// the instance label the overview falls back to ("10.0.0.1:9100",
-	// "[2001:db8::1]:9100"). Values are quoted before reaching PromQL.
-	nodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._:\[\]-]+$`)
-	backRe   = regexp.MustCompile(`^[0-9]+$`)
+	backRe = regexp.MustCompile(`^[0-9]+$`)
 )
 
 // maxLookback bounds how far back a detail view may page (back * period),
 // well past any realistic Prometheus retention.
 const maxLookback = 20 * 365 * 24 * 3600 // seconds
+
+// maxRouteID bounds a page id's length.
+const maxRouteID = 512
+
+// routeIDOK is the detail route's sanity check on a page id, which is a
+// Prometheus instance label. Prometheus does not constrain those (e.g.
+// "prod/web01"), so this only rejects what no label can be; whether the
+// target exists is asked of Prometheus.
+func routeIDOK(id string) bool {
+	if id == "" || len(id) > maxRouteID || !utf8.ValidString(id) {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
 
 type detailStats struct {
 	Avg     []float64 `json:"avg"`
@@ -97,7 +114,7 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg, ok := periodConfig[period]
-	if !ok || !nodeIDRe.MatchString(node) {
+	if !ok || !routeIDOK(node) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -123,83 +140,24 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, body)
 }
 
-// matchNodename returns the instances (passing keep) whose nodename is node.
-func matchNodename(uname map[string]unameInfo, node string, keep func(inst string) bool) map[string]unameInfo {
-	out := map[string]unameInfo{}
-	for inst, info := range uname {
-		if info.nodename == node && keep(inst) {
-			out[inst] = info
-		}
+// checkInstance confirms that inst is a node target before the detail
+// fan-out runs, so an unknown id costs one query, not twenty.
+func (s *Server) checkInstance(ctx context.Context, inst string) error {
+	up, err := s.prom.Query(ctx, `up{job="node",instance=`+prom.Quote(inst)+`}`)
+	switch {
+	case err != nil:
+		return errPrometheusUnavailable
+	case len(up) == 0:
+		return errNodeNotFound
 	}
-	return out
+	return nil
 }
 
-// instanceID handles a host without node_uname_info, which the overview
-// lists under its instance label: if node is such an instance (live, when
-// liveOnly), it is its own candidate.
-func instanceID(up map[string]float64, uname map[string]unameInfo, node string, liveOnly bool) map[string]unameInfo {
-	v, listed := up[node]
-	_, hasUname := uname[node]
-	if !listed || hasUname || (liveOnly && v != 1) {
-		return nil
-	}
-	return map[string]unameInfo{node: {nodename: node, kernel: "?"}}
-}
-
-// resolveInstance maps a nodename to its instance label, falling back to
-// uname + up lookups when the overview has not been built yet (cold start).
-// A host can carry several instance labels during a relabel, so the cold
-// path applies the same preference as the overview: online, then the most
-// recent scrape. If any lookup fails the live target can't be determined,
-// so nothing is cached and the error is retryable.
-func (s *Server) resolveInstance(ctx context.Context, node string) (string, error) {
-	if inst, ok := s.lookupNode(node); ok {
-		return inst, nil
-	}
-	raw, failed := s.prom.InstantAll(ctx, map[string]string{
-		"uname": `node_uname_info{job="node"}`,
-		"up":    `up{job="node"}`,
-		"up_ts": upTimestampQuery,
-	})
-	if len(failed) > 0 {
-		return "", errPrometheusUnavailable
-	}
-	allUp := byInstance(raw["up"])
-	allUname := parseUname(raw["uname"])
-	// A live match always outranks an offline one, so settle that first:
-	// a healthy node's lookup must not depend on recovering the history of
-	// unrelated offline targets.
-	uname := matchNodename(allUname, node, func(inst string) bool { return allUp[inst] == 1 })
-	if len(uname) == 0 {
-		uname = instanceID(allUp, allUname, node, true)
-	}
-	if len(uname) == 0 {
-		// Offline nodes drop out of the instant uname results; recover their
-		// last known nodename the way the overview does, so an open detail
-		// page keeps working through a node outage after its mapping expires.
-		if err := s.recoverUname(ctx, allUp, allUname); err != nil {
-			return "", errPrometheusUnavailable
-		}
-		uname = matchNodename(allUname, node, func(string) bool { return true })
-	}
-	if len(uname) == 0 {
-		uname = instanceID(allUp, allUname, node, false)
-	}
-	if len(uname) == 0 {
-		return "", errNodeNotFound
-	}
-	up := map[string]float64{}
-	for inst := range uname {
-		up[inst] = allUp[inst] // absent from up: counts as offline
-	}
-	inst := dedupeByNodename(up, scrapeTimes(raw["up"], raw["up_ts"]), uname)[0]
-	s.rememberNode(node, inst)
-	return inst, nil
-}
-
-func (s *Server) buildDetail(ctx context.Context, node, period string, back int) (*detailResponse, error) {
-	inst, err := s.resolveInstance(ctx, node)
-	if err != nil {
+// buildDetail shapes one host's detail view. inst is the page id: the
+// host's Prometheus instance label, which the scrape config sets and the
+// host cannot, unlike its self-reported nodename.
+func (s *Server) buildDetail(ctx context.Context, inst, period string, back int) (*detailResponse, error) {
+	if err := s.checkInstance(ctx, inst); err != nil {
 		return nil, err
 	}
 	cfg := periodConfig[period]
@@ -260,7 +218,7 @@ func (s *Server) buildDetail(ctx context.Context, node, period string, back int)
 
 	data, stats := shapeSeries(ranges)
 	return &detailResponse{
-		Info:        shapeInfo(node, info),
+		Info:        shapeInfo(inst, info),
 		Stats:       stats,
 		Data:        data,
 		MetricOrder: metricOrder,
