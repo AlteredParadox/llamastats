@@ -744,6 +744,11 @@ func TestPageIDs(t *testing.T) {
 		{"", []string{"a:9100", "a:9200", "b:9100"},
 			map[string]string{"a:9100": "a:9100", "a:9200": "a:9200", "b:9100": "b"}},
 		{".x", []string{"a.x:9100", "a:9100"}, map[string]string{"a.x:9100": "a.x:9100", "a:9100": "a:9100"}},
+		// Two exporters on one host keep their ports, but not the domain.
+		{".example.net", []string{"box1.example.net:9100", "box1.example.net:9200", "box2.example.net:9100"},
+			map[string]string{"box1.example.net:9100": "box1:9100", "box1.example.net:9200": "box1:9200", "box2.example.net:9100": "box2"}},
+		{"", []string{"[2001:db8::1]:9100", "[2001:db8::1]:9200"},
+			map[string]string{"[2001:db8::1]:9100": "[2001:db8::1]:9100", "[2001:db8::1]:9200": "[2001:db8::1]:9200"}},
 		// Several up series for one target still give one host.
 		{"", []string{"a:9100", "a:9100"}, map[string]string{"a:9100": "a"}},
 		// A short form equal to another host's full label is not used.
@@ -818,4 +823,22 @@ func TestDetailAmbiguousShortID(t *testing.T) {
 		t.Errorf("ambiguous short id = %d, want 404", code)
 	}
 	decode(t, get(t, h, "/api/detail/alpha:9200/6h/0"))
+}
+
+// A host reporting its FQDN as nodename is shown without the suffix too,
+// in the overview and on its detail page.
+func TestHostSuffixTrimsNodenames(t *testing.T) {
+	f := &fleet{uname: map[string]unameInfo{"a.example.net:9100": {nodename: "a.EXAMPLE.net"}, "b:9100": {nodename: "b"}}}
+	ids := pageIDs([]string{"a.example.net:9100", "b:9100", "c:9100"}, ".example.net")
+	got := displayNames(f, ids, ".example.net")
+	want := map[string]string{"a.example.net:9100": "a", "b:9100": "b", "c:9100": "c"}
+	if js(got) != js(want) {
+		t.Errorf("displayNames = %s, want %s", js(got), js(want))
+	}
+	info := shapeInfo("a", ".example.net", map[string][]prom.Sample{
+		"uname": {{Metric: lbl("a.example.net:9100", "nodename", "a.example.net", "release", "6.1")}},
+	})
+	if info["nodename"] != "a" {
+		t.Errorf("detail nodename = %v, want a", info["nodename"])
+	}
 }

@@ -223,7 +223,7 @@ func (s *Server) buildDetail(ctx context.Context, id, period string, back int) (
 
 	data, stats := shapeSeries(ranges)
 	return &detailResponse{
-		Info:        shapeInfo(id, info),
+		Info:        shapeInfo(id, s.hostSuffix, info),
 		Stats:       stats,
 		Data:        data,
 		MetricOrder: metricOrder,
@@ -304,11 +304,12 @@ func summarize(values []float64) (avg, hi, current float64) {
 	return round(sum/float64(len(values)), 2), round(hi, 2), round(values[len(values)-1], 2)
 }
 
-// shapeInfo builds the node summary shown above the charts.
-func shapeInfo(node string, q map[string][]prom.Sample) map[string]any {
+// shapeInfo builds the node summary shown above the charts. The nodename
+// loses the host suffix, as in the overview.
+func shapeInfo(node, suffix string, q map[string][]prom.Sample) map[string]any {
 	info := map[string]any{}
 	if u := q["uname"]; len(u) > 0 {
-		info["nodename"] = label(u[0].Metric, "nodename", node)
+		info["nodename"] = trimSuffix(label(u[0].Metric, "nodename", node), suffix)
 		info["kernel"] = label(u[0].Metric, "release", "?")
 	}
 	info["uptime"] = firstFloat(q["uptime"])

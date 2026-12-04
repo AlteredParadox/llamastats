@@ -17,9 +17,11 @@ standard library only, single static binary with the web UI embedded.
   Prometheus `instance` label, which your scrape config sets, not by the
   nodename each host reports about itself. The port is dropped, and so is
   `HOST_SUFFIX` if set: `web01.example.net:9100` becomes `/monitor/web01`
-  with `HOST_SUFFIX=example.net`. Where two targets would get the same short
-  name (`web01:9100` and `web01:9200`), both keep their full label. Full
-  labels are also accepted in URLs. The overview shows the nodename; if two
+  with `HOST_SUFFIX=example.net`, and a nodename of `web01.example.net` is
+  shown as `web01`. Where two targets would get the same short name, they
+  keep their ports (`web01:9100`, `web01:9200`), and only fall back to the
+  full label if that still clashes. Full labels are also accepted in URLs.
+  The overview shows the nodename; if two
   instances report the same one, both are listed with their id and a ⚠
   marker. During a relabel (e.g. IP → FQDN) a host can briefly appear twice
   this way, until Prometheus marks the old series stale

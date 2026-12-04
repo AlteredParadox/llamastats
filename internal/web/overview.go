@@ -323,7 +323,7 @@ func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
 	}
 	sort.Strings(instances)
 	ids := pageIDs(instances, s.hostSuffix)
-	names := displayNames(f, ids)
+	names := displayNames(f, ids, s.hostSuffix)
 	shared := sharedNames(names)
 	since := prom.Parallel(offline, func(inst string) *float64 { return s.offlineSince(ctx, inst) })
 
@@ -346,15 +346,15 @@ func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
 	return resp, nil
 }
 
-// displayNames maps each instance to the name shown for it: its nodename,
-// or its page id when it has reported none (the full instance label may
+// displayNames maps each instance to the name shown for it: its nodename
+// without the host suffix, or its page id when it has reported none (the full instance label may
 // carry the domain HOST_SUFFIX exists to keep out of the page).
-func displayNames(f *fleet, ids map[string]string) map[string]string {
+func displayNames(f *fleet, ids map[string]string, suffix string) map[string]string {
 	names := make(map[string]string, len(ids))
 	for inst, id := range ids {
 		names[inst] = id
 		if info := f.uname[inst]; info.nodename != "" {
-			names[inst] = info.nodename
+			names[inst] = trimSuffix(info.nodename, suffix)
 		}
 	}
 	return names

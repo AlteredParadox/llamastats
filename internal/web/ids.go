@@ -25,7 +25,8 @@ import (
 // instance label: the scrape config sets that label and the host cannot,
 // unlike its self-reported nodename, so no host can claim another's page.
 // The short form drops a numeric port and the configured host suffix, so
-// "box1.example.net:9100" becomes "box1" with suffix ".example.net".
+// "box1.example.net:9100" becomes "box1" with suffix ".example.net"; see
+// pageIDs for how clashes are resolved.
 
 // normalizeSuffix turns a configured host suffix into ".domain" form, or ""
 // when none is set.
@@ -37,17 +38,24 @@ func normalizeSuffix(s string) string {
 	return "." + s
 }
 
-// shortID drops a numeric port and, when it is a proper suffix, suffix
-// (case-insensitively, as DNS names are) from an instance label.
-func shortID(inst, suffix string) string {
-	h := inst
-	if host, port, err := net.SplitHostPort(inst); err == nil && host != "" && allDigits(port) {
-		h = host
-	}
+// trimSuffix drops suffix from h when it is a proper suffix, compared
+// case-insensitively, as DNS names are.
+func trimSuffix(h, suffix string) string {
 	if n := len(h) - len(suffix); suffix != "" && n > 0 && strings.EqualFold(h[n:], suffix) {
-		h = h[:n]
+		return h[:n]
 	}
 	return h
+}
+
+// idCandidates lists an instance's possible page ids, shortest first: the
+// host without port or suffix, then with its port, then the full label.
+func idCandidates(inst, suffix string) [3]string {
+	if host, port, err := net.SplitHostPort(inst); err == nil && host != "" && allDigits(port) {
+		short := trimSuffix(host, suffix)
+		return [3]string{short, net.JoinHostPort(short, port), inst}
+	}
+	short := trimSuffix(inst, suffix)
+	return [3]string{short, short, inst}
 }
 
 func allDigits(s string) bool {
@@ -62,31 +70,38 @@ func allDigits(s string) bool {
 	return true
 }
 
-// pageIDs maps each instance to its page id. An instance keeps its full
-// label whenever its short form is ambiguous: shared with another instance,
-// or equal to another instance's full label. Every id is therefore unique,
-// and no id names one host while being another host's label.
+// pageIDs maps each instance to its page id: the shortest candidate (see
+// idCandidates) that is unambiguous. An id is ambiguous when another
+// instance has the same id, or when it equals another instance's full
+// label; ambiguous ids step to their next candidate until none remain.
+// Full labels are unique, so this ends, and every id is unique and never
+// another host's label. Two exporters on one host ("box1.example.net:9100"
+// and ":9200") thus get "box1:9100" and "box1:9200", keeping the domain out.
 func pageIDs(instances []string, suffix string) map[string]string {
-	labels := make(map[string]bool, len(instances))
-	short := make(map[string]string, len(instances))
-	count := map[string]int{}
+	cands := make(map[string][3]string, len(instances))
+	level := make(map[string]int, len(instances))
 	for _, inst := range instances {
-		if labels[inst] {
-			continue // several series for one target, e.g. a relabel in flight
-		}
-		labels[inst] = true
-		short[inst] = shortID(inst, suffix)
-		count[short[inst]]++
+		cands[inst] = idCandidates(inst, suffix) // repeats collapse: one host per label
 	}
-	ids := make(map[string]string, len(instances))
-	for _, inst := range instances {
-		id := short[inst]
-		if count[id] > 1 || (id != inst && labels[id]) {
-			id = inst
+	for {
+		ids := make(map[string]string, len(cands))
+		owners := map[string]int{}
+		for inst, c := range cands {
+			ids[inst] = c[level[inst]]
+			owners[ids[inst]]++
 		}
-		ids[inst] = id
+		changed := false
+		for inst, id := range ids {
+			_, isLabel := cands[id]
+			if level[inst] < 2 && (owners[id] > 1 || (id != inst && isLabel)) {
+				level[inst]++
+				changed = true
+			}
+		}
+		if !changed {
+			return ids
+		}
 	}
-	return ids
 }
 
 // instanceFor resolves a page id against the fleet's instances: by page id
