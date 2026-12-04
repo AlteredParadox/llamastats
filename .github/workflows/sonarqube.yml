@@ -56,10 +56,13 @@ jobs:
       # Record the version with every analysis. Without it SonarQube has no
       # version boundaries, so a "previous version" New Code definition has
       # nothing to compare against and silently degrades to "the whole
-      # project". fetch-depth: 0 above makes describe work.
+      # project". fetch-depth: 0 above makes describe work. Only release-shaped
+      # tags, and only version characters, reach the scanner's arguments.
       - name: Resolve version
         id: ver
-        run: echo "v=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+        run: |
+          v="$(git describe --tags --always --match 'v[0-9]*' | tr -cd 'A-Za-z0-9._+-')"
+          echo "v=${v:-dev}" >> "$GITHUB_OUTPUT"
 
       - name: SonarQube Cloud scan
         uses: sonarsource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1

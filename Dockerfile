@@ -56,5 +56,5 @@ EXPOSE 8080
 # Point this at your Prometheus (or pass -prometheus=...).
 ENV PROMETHEUS_URL=http://localhost:9090
 
+# No -addr in CMD: a flag would override LISTEN_ADDR. The default is :8080.
 ENTRYPOINT ["/usr/local/bin/llamastats"]
-CMD ["-addr=:8080"]

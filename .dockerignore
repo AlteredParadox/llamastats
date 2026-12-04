@@ -5,3 +5,7 @@
 /llamastats-*
 /llamastats.exe
 coverage.out
+# Secrets anywhere in the tree (patterns are root-relative without **/).
+**/.env*
+**/*.pem
+**/*.key
