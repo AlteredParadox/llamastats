@@ -41,40 +41,51 @@ var idHash = func(inst string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// pageIDs maps each instance to its page id: the first idLen hex digits of
-// its hash, or the whole hash for instances whose short ids collide.
-func pageIDs(instances []string) map[string]string {
-	count := map[string]int{}
-	ids := make(map[string]string, len(instances))
-	for _, inst := range instances {
-		if _, seen := ids[inst]; seen {
-			continue // several series for one target, e.g. a relabel in flight
-		}
-		ids[inst] = idHash(inst)[:idLen]
-		count[ids[inst]]++
+// pageID is an instance's page id: the first idLen hex digits of its hash.
+// It is a function of the label alone, never of the rest of the fleet.
+func pageID(inst string) string { return idHash(inst)[:idLen] }
+
+// isPageID reports whether id has the form of a page id. Ids of that form
+// are looked up only as hashes, and anything else only as a full instance
+// label (a v0.1.0 link), so the two kinds of link can never shadow each
+// other.
+func isPageID(id string) bool {
+	if len(id) != idLen {
+		return false
 	}
-	for inst, id := range ids {
-		if count[id] > 1 {
-			ids[inst] = idHash(inst)
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
 		}
 	}
-	return ids
+	return true
 }
 
-// instanceFor resolves a page id against the fleet's instances. A full
-// instance label is accepted too, so links from v0.1.0 keep working. It
-// returns "" when nothing matches.
+// instanceFor resolves a page id, or a full instance label, against the
+// fleet's instances. It returns "" when nothing matches, and when two
+// targets share a page id: a 48-bit collision is not worth a fallback
+// scheme that would make ids depend on fleet membership, but it must not
+// show one host's page under the other's link.
 func instanceFor(id string, instances []string) string {
-	ids := pageIDs(instances)
-	for inst, pid := range ids {
-		if pid == id {
-			return inst
+	if !isPageID(id) {
+		for _, inst := range instances {
+			if inst == id {
+				return inst
+			}
 		}
+		return ""
 	}
-	if _, ok := ids[id]; ok {
-		return id
+	found := ""
+	for _, inst := range instances {
+		if pageID(inst) != id || inst == found {
+			continue // repeated series for one target are one host
+		}
+		if found != "" {
+			return ""
+		}
+		found = inst
 	}
-	return ""
+	return found
 }
 
 // normalizeSuffix turns a configured host suffix into ".domain" form, or ""

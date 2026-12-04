@@ -322,14 +322,13 @@ func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
 		}
 	}
 	sort.Strings(instances)
-	ids := pageIDs(instances)
 	names := displayNames(f, instances, s.hostSuffix)
 	shared := sharedNames(names)
 	since := prom.Parallel(offline, func(inst string) *float64 { return s.offlineSince(ctx, inst) })
 
 	resp := overviewResponse{Monitors: make([]any, 0, len(instances))}
 	for _, inst := range instances {
-		id, name := ids[inst], names[inst]
+		id, name := pageID(inst), names[inst]
 		if f.up[inst] == 1 {
 			resp.Online++
 			mon := f.online(inst, id, shared[name])

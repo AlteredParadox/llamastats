@@ -728,17 +728,14 @@ func TestDetailOfflineHostNeedsNoHistory(t *testing.T) {
 	}
 }
 
-// idOf is the page id of an instance with no colliding neighbours.
-func idOf(inst string) string { return idHash(inst)[:idLen] }
+// idOf is an instance's page id.
+func idOf(inst string) string { return pageID(inst) }
 
 func TestPageIDs(t *testing.T) {
 	insts := []string{"a:9100", "a:9100", "b.example.net:9100", "prod/web01", "[2001:db8::1]:9100"}
-	ids := pageIDs(insts)
-	if len(ids) != 4 {
-		t.Fatalf("ids = %v, want one per distinct label", ids)
-	}
-	for inst, id := range ids {
-		if id != idOf(inst) || !regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(id) {
+	for _, inst := range insts {
+		id := pageID(inst)
+		if id != idHash(inst)[:12] || !isPageID(id) {
 			t.Errorf("id(%q) = %q", inst, id)
 		}
 		if r := instanceFor(id, insts); r != inst {
@@ -748,26 +745,44 @@ func TestPageIDs(t *testing.T) {
 			t.Errorf("full label %q resolves to %q", inst, r)
 		}
 	}
-	// Ids depend on the label alone, not on the rest of the fleet.
-	if pageIDs([]string{"a:9100"})["a:9100"] != ids["a:9100"] {
-		t.Error("an id changed with fleet membership")
-	}
-	if r := instanceFor(ids["a:9100"], []string{"b.example.net:9100"}); r != "" {
+	if r := instanceFor(pageID("a:9100"), []string{"b.example.net:9100"}); r != "" {
 		t.Errorf("a removed target's id resolves to %q", r)
+	}
+	for id, want := range map[string]bool{"0123456789ab": true, "0123456789AB": false, "0123456789a": false, "0123456789abc": false, "0123456789ag": false} {
+		if isPageID(id) != want {
+			t.Errorf("isPageID(%q) = %v", id, !want)
+		}
 	}
 }
 
-// Short ids that collide fall back to full hashes, for both hosts.
+// Ids never depend on fleet membership. If two targets share an id, the
+// link resolves to neither, and once one of them is gone it again means
+// the other: the id it always had. A label shaped like an id is reachable
+// only by its own hash, never by a link that happens to spell it.
 func TestPageIDCollision(t *testing.T) {
 	old := idHash
 	t.Cleanup(func() { idHash = old })
-	idHash = func(inst string) string { return "000000000000" + inst }
-	ids := pageIDs([]string{"x", "y", "z"})
-	if ids["x"] != "000000000000x" || ids["y"] != "000000000000y" {
-		t.Errorf("ids = %v, want full hashes", ids)
+	idHash = func(inst string) string {
+		if inst == "x" || inst == "y" {
+			return "000000000000" + inst
+		}
+		return old(inst)
 	}
-	if r := instanceFor("000000000000", []string{"x", "y"}); r != "" {
-		t.Errorf("ambiguous short id resolves to %q", r)
+	if r := instanceFor("000000000000", []string{"x", "y", "z"}); r != "" {
+		t.Errorf("shared id resolves to %q", r)
+	}
+	if r := instanceFor("000000000000", []string{"x", "z"}); r != "x" {
+		t.Errorf("after y left, id resolves to %q, want x", r)
+	}
+	if pageID("x") != "000000000000" {
+		t.Errorf("id changed: %q", pageID("x"))
+	}
+	label := "abcdef012345"
+	if r := instanceFor(label, []string{label}); r != "" {
+		t.Errorf("hash-shaped label resolved by spelling: %q", r)
+	}
+	if r := instanceFor(pageID(label), []string{label}); r != label {
+		t.Errorf("hash-shaped label by its id = %q", r)
 	}
 }
 
