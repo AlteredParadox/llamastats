@@ -49,7 +49,7 @@ type fakeProm struct {
 	failMu   sync.Mutex
 	failOnly map[string]bool   // answer these exact queries with HTTP 500
 	onQuery  func()            // if set, called before answering each query
-	extraUp  map[string]string // extra targets for per-instance up queries only
+	extraUp  map[string]string // extra node targets, listed by up only
 	mu       sync.Mutex
 	queries  []string
 }
@@ -155,7 +155,11 @@ func (f *fakeProm) answer(path, q string) any {
 			sample{lbl("10.0.0.4:9100"), "1796200000"},
 		)
 	case q == `up{job="node"}`:
-		return vector(fleetUp...)
+		all := append([]sample{}, fleetUp...)
+		for inst, v := range f.extraUp {
+			all = append(all, sample{lbl(inst), v})
+		}
+		return vector(all...)
 	case q == `node_uname_info{job="node"}`:
 		return vector(
 			sample{lbl("alpha:9100", "nodename", "alpha", "release", "6.8"), "1"},
@@ -278,36 +282,40 @@ func TestOverview(t *testing.T) {
 		mm := mon.(map[string]any)
 		byID[mm["id"].(string)] = mm
 	}
-	expectFields(t, "alpha", byID["alpha:9100"], map[string]any{
+	expectFields(t, "alpha", byID[idOf("alpha:9100")], map[string]any{
 		"name": "alpha", "online": true, "provider": "ovh", "kernel": "6.8", "cpu_model": "EPYC", "vm_vendor": "QEMU",
 		"cores": 33.0, "uptime": 33.35, "cpu_pct": 33.4, "swap_pct": 0.0, "ram_total": 33.35,
 		"last_scrape": 1796299990.0, // timestamp(up), not the evaluation time
 	})
-	expectFields(t, "bravo", byID["bravo:9100"], map[string]any{
+	expectFields(t, "bravo", byID[idOf("bravo:9100")], map[string]any{
 		"name": "bravo", "online": false, "provider": "hetzner", "offline_since": fakeTime - 85,
 	})
-	if _, ok := byID["bravo:9100"]["kernel"]; ok {
+	if _, ok := byID[idOf("bravo:9100")]["kernel"]; ok {
 		t.Error("offline monitor must not carry online-only keys")
 	}
-	charlie, ok := byID["charlie:9100"]
+	charlie, ok := byID[idOf("charlie:9100")]
 	if !ok {
 		t.Fatalf("charlie missing: %v", js(byID))
+	}
+	if charlie["name"] != "charlie" {
+		t.Errorf("charlie.name = %v, want its short name (no uname to name it)", charlie["name"])
 	}
 	if v, present := charlie["offline_since"]; !present || v != nil {
 		t.Errorf("charlie.offline_since = %v (present %v), want null", v, present)
 	}
 
-	// Two instances report nodename "delta": both are listed, by instance,
-	// and flagged; neither hides the other.
-	expectFields(t, "live delta", byID["delta.example:9100"], map[string]any{
+	// Rows are keyed by page id: a hash of the instance label.
+	// Two instances report nodename "delta": both are listed, by their
+	// own ids, and flagged; neither hides the other.
+	expectFields(t, "live delta", byID[idOf("delta.example:9100")], map[string]any{
 		"name": "delta", "online": true, "conflict": true, "provider": "new", "kernel": "6.12", "swap_pct": 12.2, "cpu_pct": 0.2,
 	})
-	expectFields(t, "offline delta", byID["10.0.0.4:9100"], map[string]any{
+	expectFields(t, "offline delta", byID[idOf("10.0.0.4:9100")], map[string]any{
 		"name": "delta", "online": false, "conflict": true, "provider": "old",
 	})
-	for _, id := range []string{"alpha:9100", "bravo:9100", "charlie:9100"} {
-		if _, ok := byID[id]["conflict"]; ok {
-			t.Errorf("%s flagged as a conflict", id)
+	for _, inst := range []string{"alpha:9100", "bravo:9100", "charlie:9100"} {
+		if _, ok := byID[idOf(inst)]["conflict"]; ok {
+			t.Errorf("%s flagged as a conflict", inst)
 		}
 	}
 }
@@ -360,7 +368,7 @@ func TestOverviewConcurrentRebuild(t *testing.T) {
 
 func TestDetail(t *testing.T) {
 	s, f, _ := newTestServer(t)
-	// Cold start: no overview yet, resolved via uname.
+	// Cold start: no overview yet; the full instance label still works.
 	out := decode(t, get(t, s.Handler(), "/api/detail/alpha:9100/6h/1"))
 
 	if out["period"] != "6h" || out["back"] != 1.0 {
@@ -488,7 +496,7 @@ func TestDetailStatus(t *testing.T) {
 		"/api/detail/alpha:9100/6h/99999999999999999999":             http.StatusNotFound,
 		"/api/detail/nosuchnode/6h/0":                                http.StatusNotFound,
 		"/api/detail/alpha:9100/6h":                                  http.StatusNotFound,
-		"/api/detail/alpha/6h/0":                                     http.StatusNotFound, // a nodename is not an id
+		"/api/detail/delta/6h/0":                                     http.StatusNotFound, // a nodename is not an id
 		"/api/detail/a%00b/6h/0":                                     http.StatusBadRequest,
 		"/api/detail/a%FFb/6h/0":                                     http.StatusBadRequest,
 		"/api/detail/" + strings.Repeat("x", maxRouteID+1) + "/6h/0": http.StatusBadRequest,
@@ -642,12 +650,12 @@ func TestPagesNeverAssignMarkup(t *testing.T) {
 	}
 }
 
-// If the existence check fails, Prometheus is unreachable: 503, and the
+// If the id lookup fails, Prometheus is unreachable: 503, and the
 // next request (with Prometheus back) works; nothing is remembered.
 func TestDetailCheckFailureIsRetryable(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	h := s.Handler()
-	check := `up{job="node",instance="alpha:9100"}`
+	check := `up{job="node"}`
 	f.failQuery(check, true)
 	if code := get(t, h, "/api/detail/alpha:9100/6h/0").Code; code != http.StatusServiceUnavailable {
 		t.Errorf("status with the check failing = %d, want 503", code)
@@ -717,5 +725,129 @@ func TestDetailOfflineHostNeedsNoHistory(t *testing.T) {
 		if strings.HasPrefix(q, "last_over_time") {
 			t.Errorf("detail ran a history lookup: %s", q)
 		}
+	}
+}
+
+// idOf is an instance's page id.
+func idOf(inst string) string { return pageID(inst) }
+
+func TestPageIDs(t *testing.T) {
+	insts := []string{"a:9100", "a:9100", "b.example.net:9100", "prod/web01", "[2001:db8::1]:9100"}
+	for _, inst := range insts {
+		id := pageID(inst)
+		if id != idHash(inst)[:12] || !isPageID(id) {
+			t.Errorf("id(%q) = %q", inst, id)
+		}
+		if r := instanceFor(id, insts); r != inst {
+			t.Errorf("instanceFor(%q) = %q, want %q", id, r, inst)
+		}
+		if r := instanceFor(inst, insts); r != inst {
+			t.Errorf("full label %q resolves to %q", inst, r)
+		}
+	}
+	if r := instanceFor(pageID("a:9100"), []string{"b.example.net:9100"}); r != "" {
+		t.Errorf("a removed target's id resolves to %q", r)
+	}
+	for id, want := range map[string]bool{"0123456789ab": true, "0123456789AB": false, "0123456789a": false, "0123456789abc": false, "0123456789ag": false} {
+		if isPageID(id) != want {
+			t.Errorf("isPageID(%q) = %v", id, !want)
+		}
+	}
+}
+
+// Ids never depend on fleet membership. If two targets share an id, the
+// link resolves to neither, and once one of them is gone it again means
+// the other: the id it always had. A label shaped like an id is reachable
+// only by its own hash, never by a link that happens to spell it.
+func TestPageIDCollision(t *testing.T) {
+	old := idHash
+	t.Cleanup(func() { idHash = old })
+	idHash = func(inst string) string {
+		if inst == "x" || inst == "y" {
+			return "000000000000" + inst
+		}
+		return old(inst)
+	}
+	if r := instanceFor("000000000000", []string{"x", "y", "z"}); r != "" {
+		t.Errorf("shared id resolves to %q", r)
+	}
+	if r := instanceFor("000000000000", []string{"x", "z"}); r != "x" {
+		t.Errorf("after y left, id resolves to %q, want x", r)
+	}
+	if pageID("x") != "000000000000" {
+		t.Errorf("id changed: %q", pageID("x"))
+	}
+	label := "abcdef012345"
+	if r := instanceFor(label, []string{label}); r != "" {
+		t.Errorf("hash-shaped label resolved by spelling: %q", r)
+	}
+	if r := instanceFor(pageID(label), []string{label}); r != label {
+		t.Errorf("hash-shaped label by its id = %q", r)
+	}
+}
+
+func TestShortNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"box1.example.net:9100": "box1", "box1.EXAMPLE.NET": "box1", "example.net:9100": "example.net",
+		"d.other:9100": "d.other", "x:http": "x:http", "[2001:db8::1]:9100": "2001:db8::1",
+	} {
+		if got := shortName(in, ".example.net"); got != want {
+			t.Errorf("shortName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{"": "", " . ": "", "example.net": ".example.net", ".example.net.": ".example.net"} {
+		if got := normalizeSuffix(in); got != want {
+			t.Errorf("normalizeSuffix(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// With HOST_SUFFIX set, the domain leaves the overview: names lose it and
+// ids are hashes. A detail page is reachable by id and by full label.
+func TestHostSuffix(t *testing.T) {
+	f := newFakeProm(t)
+	s := New(Deps{Prom: f.client(), HostSuffix: "example"})
+	h := s.Handler()
+	body := get(t, h, "/api/overview").Body.String()
+	if strings.Contains(body, "example") || !strings.Contains(body, idOf("delta.example:9100")) {
+		t.Errorf("overview = %s", body)
+	}
+	for _, id := range []string{idOf("delta.example:9100"), "delta.example:9100"} {
+		f.mu.Lock()
+		f.queries = nil
+		f.mu.Unlock()
+		decode(t, get(t, h, "/api/detail/"+id+"/6h/0"))
+		f.mu.Lock()
+		hit := false
+		for _, q := range f.queries {
+			hit = hit || strings.Contains(q, `instance="delta.example:9100"`)
+		}
+		f.mu.Unlock()
+		if !hit {
+			t.Errorf("%s did not resolve to delta.example:9100", id)
+		}
+	}
+	for _, id := range []string{"delta", "delta.example"} {
+		if code := get(t, h, "/api/detail/"+id+"/6h/0").Code; code != http.StatusNotFound {
+			t.Errorf("%s = %d, want 404", id, code)
+		}
+	}
+}
+
+// A host reporting its FQDN as nodename is shown without the suffix too,
+// in the overview and on its detail page; one reporting nothing is shown
+// by its short name.
+func TestHostSuffixTrimsNodenames(t *testing.T) {
+	f := &fleet{uname: map[string]unameInfo{"a.example.net:9100": {nodename: "a.EXAMPLE.net"}, "b:9100": {nodename: "b"}}}
+	got := displayNames(f, []string{"a.example.net:9100", "b:9100", "c.example.net:9100"}, ".example.net")
+	want := map[string]string{"a.example.net:9100": "a", "b:9100": "b", "c.example.net:9100": "c"}
+	if js(got) != js(want) {
+		t.Errorf("displayNames = %s, want %s", js(got), js(want))
+	}
+	info := shapeInfo("a", ".example.net", map[string][]prom.Sample{
+		"uname": {{Metric: lbl("a.example.net:9100", "nodename", "a.example.net", "release", "6.1")}},
+	})
+	if info["nodename"] != "a" || info["name"] != "a" {
+		t.Errorf("detail nodename/name = %v/%v, want a/a", info["nodename"], info["name"])
 	}
 }

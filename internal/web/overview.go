@@ -163,7 +163,7 @@ func parseUname(samples []prom.Sample) map[string]unameInfo {
 	for _, r := range samples {
 		m := r.Metric
 		out[m["instance"]] = unameInfo{
-			nodename: label(m, "nodename", label(m, "instance", "?")),
+			nodename: m["nodename"], // "" falls back to the page id
 			kernel:   label(m, "release", "?"),
 		}
 	}
@@ -239,7 +239,7 @@ func (s *Server) recoverUname(ctx context.Context, up map[string]float64, uname 
 	for inst, res := range last {
 		if len(res) > 0 {
 			m := res[0].Metric
-			uname[inst] = unameInfo{nodename: label(m, "nodename", inst), kernel: label(m, "release", "?")}
+			uname[inst] = unameInfo{nodename: m["nodename"], kernel: label(m, "release", "?")}
 		}
 	}
 	return err
@@ -264,11 +264,11 @@ func (s *Server) recoverOffline(ctx context.Context, f *fleet) {
 	}
 }
 
-func (f *fleet) online(inst string, conflict bool) onlineMonitor {
+func (f *fleet) online(inst, id string, conflict bool) onlineMonitor {
 	v := func(k string) float64 { return orZero(f.num[k][inst]) }
 	info := f.unameOf(inst)
 	return onlineMonitor{
-		ID: inst, Name: info.nodename, Online: true, Conflict: conflict,
+		ID: id, Online: true, Conflict: conflict, // Name is set by the caller
 		Provider:   f.provider[inst],
 		Kernel:     info.kernel,
 		CPUModel:   f.cpuModel[inst],
@@ -292,13 +292,13 @@ func (f *fleet) online(inst string, conflict bool) onlineMonitor {
 	}
 }
 
-// unameOf returns an instance's uname info, defaulting the nodename to the
-// instance label itself.
+// unameOf returns an instance's uname info; see displayNames for the name
+// shown when it has no nodename.
 func (f *fleet) unameOf(inst string) unameInfo {
 	if info, ok := f.uname[inst]; ok {
 		return info
 	}
-	return unameInfo{nodename: inst, kernel: "?"}
+	return unameInfo{kernel: "?"}
 }
 
 // buildOverview queries the fleet. It fails only when the up query itself
@@ -312,7 +312,6 @@ func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
 	}
 	f := parseFleet(raw)
 	s.recoverOffline(ctx, f)
-	shared := sharedNames(f)
 
 	instances := make([]string, 0, len(f.up))
 	var offline []string
@@ -323,32 +322,50 @@ func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
 		}
 	}
 	sort.Strings(instances)
+	names := displayNames(f, instances, s.hostSuffix)
+	shared := sharedNames(names)
 	since := prom.Parallel(offline, func(inst string) *float64 { return s.offlineSince(ctx, inst) })
 
 	resp := overviewResponse{Monitors: make([]any, 0, len(instances))}
 	for _, inst := range instances {
-		name := f.unameOf(inst).nodename
+		id, name := pageID(inst), names[inst]
 		if f.up[inst] == 1 {
 			resp.Online++
-			resp.Monitors = append(resp.Monitors, f.online(inst, shared[name]))
+			mon := f.online(inst, id, shared[name])
+			mon.Name = name
+			resp.Monitors = append(resp.Monitors, mon)
 			continue
 		}
 		resp.Offline++
 		resp.Monitors = append(resp.Monitors, offlineMonitor{
-			ID: inst, Name: name, Provider: f.provider[inst], OfflineSince: since[inst], Conflict: shared[name],
+			ID: id, Name: name, Provider: f.provider[inst], OfflineSince: since[inst], Conflict: shared[name],
 		})
 	}
 	resp.Total = len(resp.Monitors)
 	return resp, nil
 }
 
-// sharedNames reports the nodenames more than one instance reports. Every
-// host is listed and linked by its instance label, so a shared name hides
+// displayNames maps each instance to the name shown for it: its nodename
+// without the host suffix, or its short name when it has reported none
+// (the full instance label may carry the domain HOST_SUFFIX keeps out).
+func displayNames(f *fleet, instances []string, suffix string) map[string]string {
+	names := make(map[string]string, len(instances))
+	for _, inst := range instances {
+		names[inst] = shortName(inst, suffix)
+		if info := f.uname[inst]; info.nodename != "" {
+			names[inst] = trimSuffix(info.nodename, suffix)
+		}
+	}
+	return names
+}
+
+// sharedNames reports the names shown for more than one instance. Every
+// host is listed and linked by its own page id, so a shared name hides
 // nothing; it is only flagged, since a host can claim any nodename.
-func sharedNames(f *fleet) map[string]bool {
+func sharedNames(names map[string]string) map[string]bool {
 	count := map[string]int{}
-	for inst := range f.up {
-		count[f.unameOf(inst).nodename]++
+	for _, name := range names {
+		count[name]++
 	}
 	shared := map[string]bool{}
 	for name, n := range count {

@@ -69,6 +69,11 @@ type Deps struct {
 	// server. Empty means any Host is accepted.
 	AllowedHosts []string
 
+	// HostSuffix is a domain (e.g. "example.net") dropped from the host
+	// names shown: reported nodenames, and the instance-label fallback for
+	// hosts that report none.
+	HostSuffix string
+
 	// Now and CacheTTL default to time.Now and 15s; tests override them.
 	Now      func() time.Time
 	CacheTTL time.Duration
@@ -85,6 +90,8 @@ type Server struct {
 	cacheTTL   time.Duration
 	// allowedHosts is nil when every Host is accepted.
 	allowedHosts map[string]bool
+	// hostSuffix is HostSuffix as ".domain", or "".
+	hostSuffix string
 
 	indexHTML   []byte
 	monitorHTML []byte
@@ -113,6 +120,7 @@ func New(d Deps) *Server {
 		thirdParty: d.ThirdPartyLicenses,
 		now:        d.Now,
 		cacheTTL:   d.CacheTTL,
+		hostSuffix: normalizeSuffix(d.HostSuffix),
 	}
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)

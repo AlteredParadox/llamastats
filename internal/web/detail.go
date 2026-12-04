@@ -50,7 +50,7 @@ var periodConfig = map[string]struct{ seconds, step int }{
 // stats arrays; the page indexes into rows by position.
 var metricOrder = []string{"cpu", "iowait", "steal", "ram", "swap", "disk", "net_rx", "net_tx", "disk_read", "disk_write"}
 
-// errNodeNotFound means no node target has the requested instance label.
+// errNodeNotFound means no node target has the requested page id.
 var errNodeNotFound = errors.New("node not found")
 
 var (
@@ -64,8 +64,8 @@ const maxLookback = 20 * 365 * 24 * 3600 // seconds
 // maxRouteID bounds a page id's length.
 const maxRouteID = 512
 
-// routeIDOK is the detail route's sanity check on a page id, which is a
-// Prometheus instance label. Prometheus does not constrain those (e.g.
+// routeIDOK is the detail route's sanity check on a page id, which is
+// derived from a Prometheus instance label. Prometheus does not constrain those (e.g.
 // "prod/web01"), so this only rejects what no label can be; whether the
 // target exists is asked of Prometheus.
 func routeIDOK(id string) bool {
@@ -140,24 +140,29 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, body)
 }
 
-// checkInstance confirms that inst is a node target before the detail
-// fan-out runs, so an unknown id costs one query, not twenty.
-func (s *Server) checkInstance(ctx context.Context, inst string) error {
-	up, err := s.prom.Query(ctx, `up{job="node",instance=`+prom.Quote(inst)+`}`)
-	switch {
-	case err != nil:
-		return errPrometheusUnavailable
-	case len(up) == 0:
-		return errNodeNotFound
+// resolveInstance maps a page id to its instance label with one query for
+// the fleet's node targets, so an unknown id costs one query, not twenty.
+func (s *Server) resolveInstance(ctx context.Context, id string) (string, error) {
+	up, err := s.prom.Query(ctx, `up{job="node"}`)
+	if err != nil {
+		return "", errPrometheusUnavailable
 	}
-	return nil
+	instances := make([]string, 0, len(up))
+	for _, r := range up {
+		instances = append(instances, r.Metric["instance"])
+	}
+	inst := instanceFor(id, instances)
+	if inst == "" {
+		return "", errNodeNotFound
+	}
+	return inst, nil
 }
 
-// buildDetail shapes one host's detail view. inst is the page id: the
-// host's Prometheus instance label, which the scrape config sets and the
-// host cannot, unlike its self-reported nodename.
-func (s *Server) buildDetail(ctx context.Context, inst, period string, back int) (*detailResponse, error) {
-	if err := s.checkInstance(ctx, inst); err != nil {
+// buildDetail shapes one host's detail view. id is the page id, derived
+// from the host's Prometheus instance label (see ids.go).
+func (s *Server) buildDetail(ctx context.Context, id, period string, back int) (*detailResponse, error) {
+	inst, err := s.resolveInstance(ctx, id)
+	if err != nil {
 		return nil, err
 	}
 	cfg := periodConfig[period]
@@ -218,7 +223,7 @@ func (s *Server) buildDetail(ctx context.Context, inst, period string, back int)
 
 	data, stats := shapeSeries(ranges)
 	return &detailResponse{
-		Info:        shapeInfo(inst, info),
+		Info:        shapeInfo(shortName(inst, s.hostSuffix), s.hostSuffix, info),
 		Stats:       stats,
 		Data:        data,
 		MetricOrder: metricOrder,
@@ -299,11 +304,13 @@ func summarize(values []float64) (avg, hi, current float64) {
 	return round(sum/float64(len(values)), 2), round(hi, 2), round(values[len(values)-1], 2)
 }
 
-// shapeInfo builds the node summary shown above the charts.
-func shapeInfo(node string, q map[string][]prom.Sample) map[string]any {
-	info := map[string]any{}
+// shapeInfo builds the node summary shown above the charts. name is the
+// host's short name, shown when it reports no nodename; the nodename loses
+// the host suffix, as in the overview.
+func shapeInfo(name, suffix string, q map[string][]prom.Sample) map[string]any {
+	info := map[string]any{"name": name}
 	if u := q["uname"]; len(u) > 0 {
-		info["nodename"] = label(u[0].Metric, "nodename", node)
+		info["nodename"] = trimSuffix(label(u[0].Metric, "nodename", name), suffix)
 		info["kernel"] = label(u[0].Metric, "release", "?")
 	}
 	info["uptime"] = firstFloat(q["uptime"])

@@ -13,12 +13,18 @@ standard library only, single static binary with the web UI embedded.
 - **Per-disk breakdown**: device, mountpoint, usage bar and capacity per filesystem
 - **Offline detection**: red-highlighted rows with "offline since" timestamps
   and live downtime counters
-- **Hosts can't impersonate each other**: detail pages are addressed by the
-  Prometheus `instance` label (`/monitor/web01.example:9100`), which your
-  scrape config sets, not by the nodename each host reports about itself.
-  The overview shows the nodename; if two instances report the same one,
-  both are listed with their instance label and a ⚠ marker. During a
-  relabel (e.g. IP → FQDN) a host can briefly appear twice this way, until
+- **Hosts can't impersonate each other**: detail pages are addressed by a
+  hash of the Prometheus `instance` label (`/monitor/3f9a2c1b07de`), which
+  your scrape config sets, not by the nodename each host reports about
+  itself. The hash keeps the scrape domain out of URLs and depends only on
+  that label, so a link keeps meaning the same target (and 404s once it is
+  gone). The one exception is a 48-bit hash collision: while two targets
+  share an id it 404s, and if one later goes, it opens the other. Full
+  instance labels from older links are also accepted, unless the label is
+  itself 12 lowercase hex digits (it reads as an id). The overview shows
+  the nodename, without `HOST_SUFFIX` if set; if two instances report the
+  same one, both are listed with their id and a ⚠ marker. During a relabel
+  (e.g. IP → FQDN) a host can briefly appear twice this way, until
   Prometheus marks the old series stale
 - **Live updates**: overview refreshes every 20s, detail pages every 30s
 - **Dark/light mode** following `prefers-color-scheme`
@@ -49,6 +55,7 @@ Browser  -->  llamastats  -->  Prometheus  -->  node-exporter (per host)
 | `-prometheus` | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus base URL     |
 | `-addr`       | `LISTEN_ADDR`    | `:8080`                 | HTTP listen address     |
 | `-allowed-hosts` | `ALLOWED_HOSTS` | empty (any Host)     | Comma-separated host names the server answers |
+| `-host-suffix` | `HOST_SUFFIX`   | empty                   | Domain dropped from displayed host names (e.g. `example.net`) |
 | `-version`    |                  |                         | Print version and exit  |
 
 Flags win over environment variables.
