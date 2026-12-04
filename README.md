@@ -17,8 +17,11 @@ standard library only, single static binary with the web UI embedded.
   hash of the Prometheus `instance` label (`/monitor/3f9a2c1b07de`), which
   your scrape config sets, not by the nodename each host reports about
   itself. The hash keeps the scrape domain out of URLs and depends only on
-  that label, so a link always means the same target (and 404s once it is
-  gone). Full instance labels are also accepted in URLs. The overview shows
+  that label, so a link keeps meaning the same target (and 404s once it is
+  gone). The one exception is a 48-bit hash collision: while two targets
+  share an id it 404s, and if one later goes, it opens the other. Full
+  instance labels from older links are also accepted, unless the label is
+  itself 12 lowercase hex digits (it reads as an id). The overview shows
   the nodename, without `HOST_SUFFIX` if set; if two instances report the
   same one, both are listed with their id and a ⚠ marker. During a relabel
   (e.g. IP → FQDN) a host can briefly appear twice this way, until
