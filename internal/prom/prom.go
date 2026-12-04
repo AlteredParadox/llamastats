@@ -23,8 +23,10 @@ package prom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -82,9 +84,62 @@ func New(baseURL string, logger *slog.Logger) *Client {
 	}
 	return &Client{
 		base:   strings.TrimRight(baseURL, "/"),
-		http:   &http.Client{},
+		http:   &http.Client{CheckRedirect: sameOrigin},
 		logger: logger,
 	}
+}
+
+// maxRedirects matches net/http's default limit.
+const maxRedirects = 10
+
+// sameOrigin follows a redirect only when it keeps the scheme and host:port
+// of the original request. A reverse proxy in front of Prometheus may
+// redirect within itself, but the dashboard must not be steered into
+// sending requests to some other server.
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	orig := via[0].URL
+	if req.URL.Scheme != orig.Scheme || req.URL.Host != orig.Host {
+		return errCrossOriginRedirect
+	}
+	return nil
+}
+
+var errCrossOriginRedirect = errors.New("refusing cross-origin redirect")
+
+var (
+	errBadURL        = errors.New("invalid Prometheus URL")
+	errTimeout       = errors.New("prometheus request timed out")
+	errRequestFailed = errors.New("prometheus request failed")
+)
+
+// safeErr reduces a transport error to something safe to log. net/http's
+// *url.Error carries the request URL (path and query included), and on a
+// refused or malformed redirect the raw Location value, so any credential
+// embedded in the configured URL or a redirect target would reach the
+// logs. Only the cause is kept, and only for causes that carry no URL:
+// cancellation, timeouts, our redirect refusal, and network errors, which
+// name just the address.
+func safeErr(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return errTimeout
+	case errors.Is(err, errCrossOriginRedirect):
+		return errCrossOriginRedirect
+	}
+	var ne *net.OpError
+	if errors.As(err, &ne) {
+		return fmt.Errorf("%w: %v", errRequestFailed, ne)
+	}
+	var te interface{ Timeout() bool }
+	if errors.As(err, &te) && te.Timeout() {
+		return errTimeout
+	}
+	return errRequestFailed
 }
 
 // Quote renders s as a PromQL string literal (PromQL accepts Go escapes), so
@@ -120,11 +175,11 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, timeou
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path+"?"+params.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return nil, errBadURL // the parse error quotes the whole URL
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, safeErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

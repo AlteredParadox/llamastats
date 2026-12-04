@@ -59,6 +59,10 @@ var (
 	backRe   = regexp.MustCompile(`^[0-9]+$`)
 )
 
+// maxLookback bounds how far back a detail view may page (back * period),
+// well past any realistic Prometheus retention.
+const maxLookback = 20 * 365 * 24 * 3600 // seconds
+
 type detailStats struct {
 	Avg     []float64 `json:"avg"`
 	Max     []float64 `json:"max"`
@@ -92,8 +96,13 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := periodConfig[period]; !ok || !nodeIDRe.MatchString(node) {
+	cfg, ok := periodConfig[period]
+	if !ok || !nodeIDRe.MatchString(node) {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if back > maxLookback/cfg.seconds {
+		http.NotFound(w, r)
 		return
 	}
 	resp, err := s.buildDetail(r.Context(), node, period, back)

@@ -139,3 +139,75 @@ func TestQuote(t *testing.T) {
 		t.Errorf("Quote = %s", got)
 	}
 }
+
+// Redirects are followed only within the configured origin.
+func TestRedirects(t *testing.T) {
+	var otherHits int
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHits++
+		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
+	}))
+	t.Cleanup(other.Close)
+
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/query":
+			if r.URL.Query().Get("query") == "away" {
+				http.Redirect(w, r, other.URL+"/api/v1/query?query=x", http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, "/prom/api/v1/query?query=x", http.StatusFound)
+		case "/prom/api/v1/query":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"instance":"a"},"value":[1,"1"]}]}}`))
+		case "/api/v1/query_range":
+			http.Redirect(w, r, "/api/v1/query_range", http.StatusFound) // loops
+		}
+	})
+	if got, err := c.Query(context.Background(), "here"); err != nil || len(got) != 1 {
+		t.Errorf("same-origin redirect: %v, %v", got, err)
+	}
+	if _, err := c.Query(context.Background(), "away"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Errorf("cross-origin redirect: err = %v", err)
+	}
+	if otherHits != 0 {
+		t.Errorf("other origin was contacted %d times", otherHits)
+	}
+	if got := c.Range(context.Background(), "q", 0, 1, 1); got != nil {
+		t.Errorf("redirect loop: %v", got)
+	}
+}
+
+// Errors must not carry the configured URL's path/query/userinfo or a
+// redirect target, since they are logged.
+func TestErrorsCarryNoURL(t *testing.T) {
+	const marker = "s3cretmarker"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("query") == "away" {
+			w.Header().Set("Location", "http://other.invalid/"+marker+"?t="+marker)
+		} else {
+			w.Header().Set("Location", "http://[bad"+marker)
+		}
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	clients := map[string]*Client{
+		"redirect": New("http://u:"+marker+"@"+strings.TrimPrefix(srv.URL, "http://")+"/"+marker, nil),
+		"refused":  New("http://u:"+marker+"@"+strings.TrimPrefix(closed.URL, "http://")+"/"+marker+"?t="+marker, nil),
+		"badurl":   New("http://u:"+marker+"@[::1/"+marker, nil),
+	}
+	for name, c := range clients {
+		for _, q := range []string{"away", "malformed"} {
+			_, err := c.Query(context.Background(), q)
+			if err == nil {
+				t.Errorf("%s/%s: no error", name, q)
+				continue
+			}
+			if strings.Contains(err.Error(), marker) {
+				t.Errorf("%s/%s: error leaks URL: %v", name, q, err)
+			}
+		}
+	}
+}

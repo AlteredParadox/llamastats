@@ -286,7 +286,13 @@ footer.legal a { color: inherit; }
 
 <script src="/static/apexcharts.min.js"></script>
 <script>
-const NODE_ID = decodeURIComponent(window.location.pathname.replace("/monitor/", ""));
+// A malformed escape in the URL must not stop the whole script; the raw
+// segment then simply fails the API's node check.
+function nodeFromPath() {
+    const raw = window.location.pathname.replace("/monitor/", "");
+    try { return decodeURIComponent(raw); } catch { return raw; }
+}
+const NODE_ID = nodeFromPath();
 const PERIODS = ["6h", "12h", "24h", "3d", "7d", "14d", "28d", "3m", "6m", "1y"];
 const METRIC_NAMES = ["CPU", "IOwait", "Steal", "RAM", "Swap", "Disk", "Net RX", "Net TX", "Disk Read", "Disk Write"];
 const METRIC_COLORS = ["#1a73e8", "#f9a825", "#e53935", "#43a047", "#00897b", "#8e24aa", "#43a047", "#ff9800", "#43a047", "#ff9800"];

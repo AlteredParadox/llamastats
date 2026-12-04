@@ -43,9 +43,17 @@ Browser  -->  llamastats  -->  Prometheus  -->  node-exporter (per host)
 |---------------|------------------|-------------------------|-------------------------|
 | `-prometheus` | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus base URL     |
 | `-addr`       | `LISTEN_ADDR`    | `:8080`                 | HTTP listen address     |
+| `-allowed-hosts` | `ALLOWED_HOSTS` | empty (any Host)     | Comma-separated host names the server answers |
 | `-version`    |                  |                         | Print version and exit  |
 
 Flags win over environment variables.
+
+Set `ALLOWED_HOSTS` to the name(s) people use to reach the dashboard (for
+example `stats.example.com,localhost`). Requests for any other `Host` get
+`421`, which stops a malicious web page from using DNS rebinding to read
+the dashboard through a visitor's browser. Ports are ignored, and IPv6
+addresses are written without brackets or with them (`::1` or `[::1]`).
+Include `localhost` if something probes the service locally.
 
 ## Build
 
@@ -81,7 +89,13 @@ systemctl enable --now llamastats
 
 Run it behind a reverse proxy (Caddy, nginx) for TLS. llamastats has no login
 of its own, so restrict access at the proxy or network if the dashboard
-shouldn't be public.
+shouldn't be public, and set `ALLOWED_HOSTS` (see [Flags](#flags)). The proxy
+must pass the visitor's `Host` through: nginx sends the upstream's name by
+default, so add `proxy_set_header Host $host;` (Caddy passes it already).
+
+The Prometheus client follows redirects only within the configured
+Prometheus origin. Logs show only the origin of `PROMETHEUS_URL`, never
+credentials, paths or query strings from it or from a redirect.
 
 ### Docker
 
