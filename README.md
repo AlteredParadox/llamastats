@@ -7,7 +7,14 @@ standard library only, single static binary with the web UI embedded.
 ## Features
 
 - **Overview table**: every node in a sortable, filterable table showing CPU%,
-  IOwait%, Steal%, RAM, Swap, Disk, Network IO, Disk IO, uptime and more
+  IOwait%, Steal%, their 7-day averages, RAM, Swap, Disk, Network IO, Disk IO,
+  uptime and more
+- **Choose and size columns**: hide or show columns, drag header edges (or
+  use the arrow keys on them) to resize, Fit columns to their contents, Fit
+  to page to fill the window, or Reset widths. Saved per browser
+- **7-day IOwait and Steal**: each host's average over the time it was up in
+  the last week, so new hosts and downtime don't drag it down. Cached for 5
+  minutes, since it scans a week of samples
 - **Per-node detail pages**: time-series charts (CPU/RAM/Swap/Disk usage,
   Network, Disk IO) over 6 hours to 1 year, with paging back through time
 - **Per-disk breakdown**: device, mountpoint, usage bar and capacity per filesystem

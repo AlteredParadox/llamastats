@@ -47,9 +47,10 @@ type fakeProm struct {
 	requests atomic.Int64
 	fail     atomic.Bool // answer every query with HTTP 500
 	failMu   sync.Mutex
-	failOnly map[string]bool   // answer these exact queries with HTTP 500
-	onQuery  func()            // if set, called before answering each query
-	extraUp  map[string]string // extra node targets, listed by up only
+	failOnly map[string]bool          // answer these exact queries with HTTP 500
+	onQuery  func()                   // if set, called before answering each query
+	hold     map[string]chan struct{} // answer these exact queries once closed
+	extraUp  map[string]string        // extra node targets, listed by up only
 	mu       sync.Mutex
 	queries  []string
 }
@@ -112,10 +113,13 @@ func (f *fakeProm) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests.Add(1)
 	q := r.URL.Query().Get("query")
 	f.failMu.Lock()
-	failQ, hook := f.failOnly[q], f.onQuery
+	failQ, hook, hold := f.failOnly[q], f.onQuery, f.hold[q]
 	f.failMu.Unlock()
 	if hook != nil {
 		hook()
+	}
+	if hold != nil {
+		<-hold
 	}
 	if f.fail.Load() || failQ {
 		http.Error(w, "down", http.StatusInternalServerError)
@@ -142,6 +146,10 @@ func (f *fakeProm) answer(path, q string) any {
 	}
 
 	switch {
+	case q == weeklyAvg("iowait"):
+		return vector(sample{lbl("alpha:9100"), "4.44"}, sample{lbl("delta.example:9100"), "0.5"})
+	case q == weeklyAvg("steal"): // delta has no steal rate yet
+		return vector(sample{lbl("alpha:9100"), "1.26"})
 	case pre("last_over_time(node_uname_info") && has("bravo"):
 		return vector(sample{lbl("bravo:9100", "nodename", "bravo", "release", "6.1"), "1"})
 	case pre("last_over_time(up") && has("bravo"):
@@ -320,6 +328,153 @@ func TestOverview(t *testing.T) {
 	}
 }
 
+// holdQuery makes one exact query wait until the returned func is called.
+func (f *fakeProm) holdQuery(q string) (release func()) {
+	ch := make(chan struct{})
+	f.failMu.Lock()
+	if f.hold == nil {
+		f.hold = map[string]chan struct{}{}
+	}
+	f.hold[q] = ch
+	f.failMu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }
+}
+
+// waitWeekly waits for an in-flight 7-day refresh, if any.
+func waitWeekly(s *Server) {
+	s.weekly.mu.Lock()
+	done := s.weekly.done
+	s.weekly.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// weeklyRow returns one host's 7-day averages from the overview, then lets
+// any 7-day refresh that overview started finish.
+func weeklyRow(t *testing.T, s *Server, inst string) (iowait, steal any) {
+	t.Helper()
+	monitors := decode(t, get(t, s.Handler(), "/api/overview"))["monitors"].([]any)
+	waitWeekly(s)
+	for _, mon := range monitors {
+		if mm := mon.(map[string]any); mm["id"] == idOf(inst) {
+			return mm["iowait_7d_pct"], mm["steal_7d_pct"]
+		}
+	}
+	t.Fatalf("%s missing from overview", inst)
+	return nil, nil
+}
+
+// rebuilt is weeklyRow on the next overview rebuild, which sees what a
+// refresh started by the previous one fetched.
+func rebuilt(t *testing.T, s *Server, c *clock, inst string) (iowait, steal any) {
+	t.Helper()
+	c.add(16 * time.Second)
+	return weeklyRow(t, s, inst)
+}
+
+func (f *fakeProm) count(q string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, seen := range f.queries {
+		if seen == q {
+			n++
+		}
+	}
+	return n
+}
+
+func TestOverviewWeekly(t *testing.T) {
+	s, f, c := newTestServer(t)
+	weeklyRow(t, s, "alpha:9100") // starts the first refresh
+	if io, st := rebuilt(t, s, c, "alpha:9100"); io != 4.4 || st != 1.3 {
+		t.Errorf("alpha 7d = %v/%v, want 4.4/1.3", io, st)
+	}
+	// No steal series for delta: unknown, not a misleading 0%.
+	if io, st := rebuilt(t, s, c, "delta.example:9100"); io != 0.5 || st != nil {
+		t.Errorf("delta 7d = %v/%v, want 0.5/null", io, st)
+	}
+	// Overview rebuilds reuse the 7-day values until weeklyTTL.
+	if n := f.count(weeklyAvg("iowait")); n != 1 {
+		t.Fatalf("7d query re-ran within its TTL: %d runs", n)
+	}
+	c.add(weeklyTTL)
+	weeklyRow(t, s, "alpha:9100")
+	if n := f.count(weeklyAvg("iowait")); n != 2 {
+		t.Errorf("7d query not refreshed after its TTL: %d runs", n)
+	}
+
+	// A failed refresh keeps the last good values.
+	f.failQuery(weeklyAvg("iowait"), true)
+	c.add(weeklyTTL)
+	weeklyRow(t, s, "alpha:9100")
+	if io, _ := rebuilt(t, s, c, "alpha:9100"); io != 4.4 {
+		t.Errorf("alpha iowait 7d after failed refresh = %v, want last good 4.4", io)
+	}
+}
+
+// A 7-day query that fails with nothing cached shows null, and is retried
+// after weeklyRetry rather than on every overview rebuild.
+func TestOverviewWeeklyFailure(t *testing.T) {
+	s, f, c := newTestServer(t)
+	f.failQuery(weeklyAvg("steal"), true)
+	weeklyRow(t, s, "alpha:9100")
+	if io, st := rebuilt(t, s, c, "alpha:9100"); io != 4.4 || st != nil {
+		t.Fatalf("alpha 7d = %v/%v, want 4.4/null", io, st)
+	}
+	f.failQuery(weeklyAvg("steal"), false)
+	if _, st := rebuilt(t, s, c, "alpha:9100"); st != nil {
+		t.Errorf("steal 7d retried before weeklyRetry: %v", st)
+	}
+	if n := f.count(weeklyAvg("iowait")); n != 1 {
+		t.Errorf("7d queries re-ran before weeklyRetry: %d runs", n)
+	}
+	c.add(weeklyRetry)
+	weeklyRow(t, s, "alpha:9100")
+	if _, st := rebuilt(t, s, c, "alpha:9100"); st != 1.3 {
+		t.Errorf("steal 7d after retry = %v, want 1.3", st)
+	}
+}
+
+// A 7-day query that hangs holds up neither the overview nor later
+// rebuilds, and only one refresh runs at a time.
+func TestOverviewWeeklyDoesNotBlock(t *testing.T) {
+	s, f, c := newTestServer(t)
+	release := f.holdQuery(weeklyAvg("iowait"))
+	defer release()
+	for range 3 {
+		got := make(chan [2]any, 1)
+		go func() {
+			rec := get(t, s.Handler(), "/api/overview")
+			var out struct {
+				Monitors []map[string]any `json:"monitors"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			for _, mm := range out.Monitors {
+				if mm["id"] == idOf("alpha:9100") {
+					got <- [2]any{mm["iowait_7d_pct"], mm["cpu_pct"]}
+				}
+			}
+		}()
+		select {
+		case row := <-got:
+			if row[0] != nil || row[1] != 33.4 {
+				t.Errorf("alpha iowait 7d/cpu = %v/%v, want null/33.4 while the 7d query hangs", row[0], row[1])
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("overview waited for the hung 7-day query")
+		}
+		c.add(weeklyTTL + 16*time.Second)
+	}
+	release()
+	waitWeekly(s)
+	if n := f.count(weeklyAvg("iowait")); n != 1 {
+		t.Errorf("7d query started %d times while one was in flight, want 1", n)
+	}
+}
+
 // expectFields checks the given fields of one decoded row.
 func expectFields(t *testing.T, what string, row, want map[string]any) {
 	t.Helper()
@@ -334,6 +489,7 @@ func TestOverviewCache(t *testing.T) {
 	s, f, c := newTestServer(t)
 	h := s.Handler()
 	get(t, h, "/api/overview")
+	waitWeekly(s) // its requests must not land in the counts below
 	n := f.requests.Load()
 	get(t, h, "/api/overview")
 	if got := f.requests.Load(); got != n {
@@ -351,6 +507,7 @@ func TestOverviewConcurrentRebuild(t *testing.T) {
 	s, f, _ := newTestServer(t)
 	h := s.Handler()
 	get(t, h, "/api/overview")
+	waitWeekly(s) // a build's count includes its 7-day refresh
 	perBuild := f.requests.Load()
 
 	s2, f2, _ := newTestServer(t)
@@ -361,6 +518,7 @@ func TestOverviewConcurrentRebuild(t *testing.T) {
 		go func() { defer wg.Done(); get(t, h2, "/api/overview") }()
 	}
 	wg.Wait()
+	waitWeekly(s2)
 	if got := f2.requests.Load(); got != perBuild {
 		t.Errorf("8 concurrent loads made %d prometheus requests, want %d (one build)", got, perBuild)
 	}
@@ -575,6 +733,7 @@ func TestOverviewOutageServesStaleSnapshot(t *testing.T) {
 	s, f, c := newTestServer(t)
 	h := s.Handler()
 	good := decode(t, get(t, h, "/api/overview"))
+	waitWeekly(s) // its requests must not land in the counts below
 	builtAt := c.now()
 
 	f.fail.Store(true)
@@ -700,6 +859,7 @@ func TestOverviewCacheTTLStartsAfterRebuild(t *testing.T) {
 	f.onQuery = func() { c.add(time.Second) } // ~25 queries: rebuild > TTL
 	f.failMu.Unlock()
 	get(t, h, "/api/overview")
+	waitWeekly(s) // its queries advance the clock too
 	f.failMu.Lock()
 	f.onQuery = nil
 	f.failMu.Unlock()

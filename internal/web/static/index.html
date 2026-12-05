@@ -136,10 +136,7 @@ th {
 }
 th:hover { opacity: 0.85; }
 th .sort-arrow { margin-left: 3px; font-size: 10px; }
-td:first-child, th:first-child { text-align: left; }
-td:nth-child(2), th:nth-child(2) { text-align: left; }
-td:nth-child(3), th:nth-child(3) { text-align: left; }
-td:nth-child(4), th:nth-child(4) { text-align: left; }
+th.left, td.left { text-align: left; }
 tbody tr:nth-child(even) td { background: var(--stripe-bg); }
 tr:hover td { background: var(--hover-bg); }
 tbody tr.offline td, tbody tr.offline:nth-child(even) td { background: var(--offline-bg); }
@@ -172,6 +169,72 @@ a.node-link:hover { text-decoration: underline; }
 .orange { color: #ff9800; }
 .red { color: #f44336; }
 .offline-text { color: #f44336; font-style: italic; font-size: 12px; }
+/* Column chooser and width tools. */
+.grid-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.grid-tools button:disabled { opacity: 0.45; cursor: default; }
+.col-chooser { position: relative; }
+.col-chooser summary {
+    list-style: none;
+    background: var(--header-bg);
+    color: #fff;
+    padding: 6px 14px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    user-select: none;
+}
+.col-chooser summary::-webkit-details-marker { display: none; }
+.col-chooser summary:hover { opacity: 0.85; }
+.chooser-panel {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 10;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+    padding: 8px 12px;
+}
+/* Two columns, filled top to bottom so they read in table order. */
+.chooser-grid { display: grid; grid-auto-flow: column; gap: 4px 18px; }
+.chooser-panel label { display: flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; }
+.chooser-panel .chooser-all { display: flex; gap: 8px; margin-top: 8px; }
+.chooser-panel .chooser-all button { padding: 3px 10px; }
+/* Custom widths: fixed layout from the colgroup, overflow ellipsized. */
+table.fixed-widths { table-layout: fixed; }
+table.fixed-widths th, table.fixed-widths td { overflow: hidden; text-overflow: ellipsis; }
+/* Measuring content widths: every column at its natural width. The table
+   is max-content so the scroll wrapper cannot squeeze it, and the offline
+   message (one cell spanning many columns) is left out so it does not
+   inflate the columns it spans. */
+table.measuring { table-layout: auto; width: max-content !important; }
+table.measuring td.offline-text { display: none; }
+th .column-resizer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 8px;
+    cursor: col-resize;
+    touch-action: none;
+}
+th .column-resizer::after {
+    content: "";
+    position: absolute;
+    top: 25%;
+    bottom: 25%;
+    right: 2px;
+    border-right: 2px solid rgba(255,255,255,0.25);
+}
+th .column-resizer:hover::after, th .column-resizer:focus-visible::after,
+th .column-resizer.resizing::after { border-color: #fff; }
+th .column-resizer:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+.resizing-columns, .resizing-columns * { cursor: col-resize !important; user-select: none !important; }
+.sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .loading {
     text-align: center;
     padding: 40px;
@@ -198,9 +261,20 @@ footer.legal a { color: inherit; }
         <span id="counts"></span>
     </span>
     <input type="text" id="filter" placeholder="Filter nodes..." aria-label="Filter nodes" oninput="applyFilter()">
+    <div class="grid-tools">
+        <details class="col-chooser" id="col-chooser">
+            <summary id="col-chooser-label">Columns</summary>
+            <div class="chooser-panel" id="chooser-panel"></div>
+        </details>
+        <button type="button" id="fit-columns" title="Shrink or grow each column to its widest visible cell">Fit columns</button>
+        <button type="button" id="fit-page">Fit to page</button>
+        <button type="button" id="reset-widths" title="Back to automatic widths">Reset widths</button>
+        <span class="sr-only" id="grid-status" aria-live="polite"></span>
+    </div>
 </div>
-<div class="table-wrap">
-    <table>
+<div class="table-wrap" id="table-wrap">
+    <table id="grid">
+        <colgroup id="colgroup"></colgroup>
         <thead id="thead"><tr><th scope="col">Node</th></tr></thead>
         <tbody id="tbody"></tbody>
     </table>
@@ -224,6 +298,10 @@ const COLUMNS = [
     {key: "cpu_pct",    label: "CPU%",       fmt: v => fmtPct(v), color: v => colorPct(v, 65, 85)},
     {key: "iowait_pct", label: "IOwait%",    fmt: v => fmtPct(v), color: v => colorPct(v, 10, 30)},
     {key: "steal_pct",  label: "Steal%",     fmt: v => fmtPct(v), color: v => colorPct(v, 5, 10)},
+    {key: "iowait_7d_pct", label: "IOwait% (7d)", fmt: v => fmtPct(v), color: v => colorPct(v, 10, 30),
+     title: "Average IOwait over the last 7 days"},
+    {key: "steal_7d_pct",  label: "Steal% (7d)",  fmt: v => fmtPct(v), color: v => colorPct(v, 5, 10),
+     title: "Average CPU steal over the last 7 days"},
     {key: "ram_total",  label: "RAM",        fmt: fmtBytes},
     {key: "ram_pct",    label: "RAM%",       fmt: v => fmtPct(v), color: v => colorPct(v, 65, 85)},
     {key: "swap_total", label: "Swap",       fmt: fmtBytes},
@@ -236,6 +314,53 @@ const COLUMNS = [
     {key: "disk_write", label: "Write IO",   fmt: fmtSpeed},
     {key: "last_scrape", label: "Last Updated", fmt: fmtAgo},
 ];
+
+// Column visibility and widths are per browser, in localStorage. The hidden
+// set is stored (not the visible one) so columns added later show up.
+// Widths are empty until the user resizes or fits: the table then keeps its
+// automatic layout, filling the page.
+const HIDDEN_KEY = "llamastats.overview.hidden";
+const WIDTHS_KEY = "llamastats.overview.widths";
+const MIN_WIDTH = 40;
+const MAX_WIDTH = 1200;
+const COLUMN_KEYS = new Set(COLUMNS.map(col => col.key));
+let hidden = loadHidden();
+let widths = loadWidths();
+
+function loadHidden() {
+    try {
+        const stored = JSON.parse(localStorage.getItem(HIDDEN_KEY) || "[]");
+        if (Array.isArray(stored)) {
+            return new Set(stored.filter(key => COLUMN_KEYS.has(key) && key !== "name"));
+        }
+    } catch (_) { /* Storage may be unavailable; everything is shown. */ }
+    return new Set();
+}
+
+function loadWidths() {
+    const out = Object.create(null);
+    try {
+        const stored = JSON.parse(localStorage.getItem(WIDTHS_KEY) || "{}");
+        if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+            for (const [key, w] of Object.entries(stored)) {
+                if (COLUMN_KEYS.has(key) && Number.isInteger(w) && w >= MIN_WIDTH && w <= MAX_WIDTH) out[key] = w;
+            }
+        }
+    } catch (_) { /* Automatic widths, then. */ }
+    return out;
+}
+
+function store(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* not persisted */ }
+}
+
+function visibleColumns() {
+    return COLUMNS.filter(col => !hidden.has(col.key));
+}
+
+function hasCustomWidths() {
+    return Object.keys(widths).length > 0;
+}
 
 let monitors = [];
 let sortCol = "name";
@@ -317,11 +442,20 @@ function fmtOfflineSince(ts) {
     return "Offline since " + dateStr + " (" + fmtDowntime(elapsed) + ")";
 }
 
-// Build table header
+// Build table header (and the colgroup that carries custom widths)
 function buildHeader() {
     const tr = document.createElement("tr");
-    COLUMNS.forEach(col => {
+    const group = document.getElementById("colgroup");
+    group.innerHTML = "";
+    visibleColumns().forEach(col => {
+        const c = document.createElement("col");
+        c.dataset.key = col.key;
+        group.appendChild(c);
         const th = document.createElement("th");
+        th.scope = "col";
+        th.dataset.key = col.key;
+        if (col.align === "left") th.className = "left";
+        if (col.title) th.title = col.title;
         th.textContent = col.label;
         th.onclick = () => {
             if (sortCol === col.key) sortAsc = !sortAsc;
@@ -332,10 +466,12 @@ function buildHeader() {
         arrow.className = "sort-arrow";
         arrow.id = "sort-" + col.key;
         th.appendChild(arrow);
+        th.appendChild(resizeHandle(col));
         tr.appendChild(th);
     });
     document.getElementById("thead").innerHTML = "";
     document.getElementById("thead").appendChild(tr);
+    updateChooserLabel();
 }
 
 function updateSortArrows() {
@@ -377,6 +513,7 @@ function compareMonitors(a, b) {
 // Name column: status dot plus a detail link for online nodes.
 function nameCell(m) {
     const td = document.createElement("td");
+    td.className = "left";
     const dot = document.createElement("span");
     dot.className = "status-dot " + (m.online ? "online" : "offline");
     td.appendChild(dot);
@@ -387,6 +524,7 @@ function nameCell(m) {
     }
     label.textContent = m.name;
     td.appendChild(label);
+    if (!m.online) td.title = fmtOfflineSince(m.offline_since);
     if (m.conflict) {
         const inst = document.createElement("span");
         inst.className = "host-instance";
@@ -401,18 +539,24 @@ function nameCell(m) {
     return td;
 }
 
-// Offline rows show the provider, then one cell spanning the remaining
-// columns with the live "offline since" counter.
+// Offline rows show the provider (when visible), then one cell spanning the
+// remaining columns with the live "offline since" counter. Provider is
+// always the column right after Name, as columns are only hidden, never
+// reordered.
 function appendOfflineCells(tr, m) {
-    const provider = document.createElement("td");
-    provider.textContent = m.provider || "-";
-    provider.style.textAlign = "left";
-    tr.appendChild(provider);
+    let rest = visibleColumns().length - 1;
+    if (!hidden.has("provider")) {
+        const provider = document.createElement("td");
+        provider.textContent = m.provider || "-";
+        provider.className = "left";
+        tr.appendChild(provider);
+        rest--;
+    }
+    if (rest < 1) return; // the name cell's tooltip still says since when
 
     const since = document.createElement("td");
-    since.colSpan = COLUMNS.length - 2;
-    since.className = "offline-text";
-    since.style.textAlign = "left";
+    since.colSpan = rest;
+    since.className = "offline-text left";
     since.textContent = fmtOfflineSince(m.offline_since);
     if (m.offline_since) since.dataset.offlineSince = m.offline_since;
     tr.appendChild(since);
@@ -423,10 +567,13 @@ function valueCell(m, col) {
     const val = m[col.key];
     td.textContent = col.fmt ? col.fmt(val) : (val ?? "-");
     if (col.key === "last_scrape" && val) td.dataset.scrapeTs = val;
+    const classes = [];
+    if (col.align === "left") classes.push("left");
     if (col.color) {
         const c = col.color(val);
-        if (c) td.className = c;
+        if (c) classes.push(c);
     }
+    td.className = classes.join(" ");
     return td;
 }
 
@@ -434,7 +581,7 @@ function monitorRow(m) {
     const tr = document.createElement("tr");
     tr.appendChild(nameCell(m));
     if (m.online) {
-        COLUMNS.slice(1).forEach(col => tr.appendChild(valueCell(m, col)));
+        visibleColumns().slice(1).forEach(col => tr.appendChild(valueCell(m, col)));
     } else {
         tr.className = "offline";
         appendOfflineCells(tr, m);
@@ -456,7 +603,14 @@ function totalCell(col, nodes) {
     } else if (key === "cores") {
         td.textContent = sum(key);
     } else if (key.endsWith("_pct")) {
-        const avg = sum(key) / nodes.length;
+        // Averaged over the hosts that have a value (7-day averages can be
+        // unknown for a host).
+        const known = nodes.filter(m => m[key] != null);
+        if (!known.length) {
+            td.textContent = "-";
+            return td;
+        }
+        const avg = sum(key) / known.length;
         td.textContent = avg.toFixed(1) + "%";
         const c = col.color ? col.color(avg) : "";
         if (c) td.className = c;
@@ -475,9 +629,10 @@ function totalsRow(nodes) {
     tr.className = "totals";
     const first = document.createElement("td");
     first.textContent = "Totals / Averages (" + nodes.length + ")";
+    first.className = "left";
     first.style.fontWeight = "600";
     tr.appendChild(first);
-    COLUMNS.slice(1).forEach(col => tr.appendChild(totalCell(col, nodes)));
+    visibleColumns().slice(1).forEach(col => tr.appendChild(totalCell(col, nodes)));
     return tr;
 }
 
@@ -492,6 +647,324 @@ function renderTable() {
 
     const onlineNodes = filtered.filter(m => m.online);
     if (onlineNodes.length >= 2) tbody.appendChild(totalsRow(onlineNodes));
+    applyWidths();
+}
+
+// ---- Column chooser ----
+
+function updateChooserLabel() {
+    document.getElementById("col-chooser-label").textContent =
+        "Columns " + visibleColumns().length + "/" + COLUMNS.length;
+}
+
+function setHidden(next) {
+    hidden = next;
+    store(HIDDEN_KEY, [...hidden]);
+    if (hidden.has(sortCol)) { sortCol = "name"; sortAsc = true; }
+    buildHeader();
+    renderTable();
+}
+
+function buildChooser() {
+    const panel = document.getElementById("chooser-panel");
+    panel.innerHTML = "";
+    const list = document.createElement("div");
+    list.className = "chooser-grid";
+    list.style.gridTemplateRows = "repeat(" + Math.ceil(COLUMNS.length / 2) + ", auto)";
+    panel.appendChild(list);
+    COLUMNS.forEach(col => {
+        const label = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.dataset.key = col.key;
+        box.checked = !hidden.has(col.key);
+        box.disabled = col.key === "name"; // rows hang off the name column
+        box.onchange = () => {
+            const next = new Set(hidden);
+            if (box.checked) next.delete(col.key); else next.add(col.key);
+            setHidden(next);
+        };
+        label.appendChild(box);
+        label.appendChild(document.createTextNode(col.label));
+        if (col.title) label.title = col.title;
+        list.appendChild(label);
+    });
+    const all = document.createElement("div");
+    all.className = "chooser-all";
+    const showAll = document.createElement("button");
+    showAll.type = "button";
+    showAll.textContent = "Show all";
+    showAll.onclick = () => {
+        panel.querySelectorAll("input").forEach(box => { box.checked = true; });
+        setHidden(new Set());
+    };
+    all.appendChild(showAll);
+    panel.appendChild(all);
+}
+
+// Close the chooser on a click outside it, or Escape.
+document.addEventListener("click", e => {
+    const chooser = document.getElementById("col-chooser");
+    if (chooser.open && !chooser.contains(e.target)) chooser.open = false;
+});
+document.addEventListener("keydown", e => {
+    const chooser = document.getElementById("col-chooser");
+    if (e.key === "Escape" && chooser.open) {
+        chooser.open = false;
+        chooser.querySelector("summary").focus();
+    }
+});
+
+// ---- Column widths ----
+// With no custom widths the table uses automatic layout at full width, as
+// it always has. The first resize or fit freezes every visible column at a
+// pixel width and switches to fixed layout; Reset widths goes back.
+
+const grid = document.getElementById("grid");
+const wrap = document.getElementById("table-wrap");
+let drag = null;
+
+function clampWidth(w) {
+    return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(w)));
+}
+
+function gridStatus(text) {
+    document.getElementById("grid-status").textContent = text;
+}
+
+// The width each visible column needs for its widest cell. Automatic
+// layout at max-content does the measuring; widths are restored before
+// returning, within one task, so nothing is painted in between.
+function measureContentWidths() {
+    const cols = Array.from(document.querySelectorAll("#colgroup col"));
+    const saved = cols.map(c => c.style.width);
+    const savedTable = grid.style.width;
+    const fixed = grid.classList.contains("fixed-widths");
+    cols.forEach(c => { c.style.width = ""; });
+    grid.style.width = "";
+    grid.classList.remove("fixed-widths");
+    grid.classList.add("measuring");
+    const measured = Object.create(null);
+    for (const th of document.querySelectorAll("#thead th")) {
+        measured[th.dataset.key] = clampWidth(Math.ceil(th.getBoundingClientRect().width));
+    }
+    grid.classList.remove("measuring");
+    grid.classList.toggle("fixed-widths", fixed);
+    cols.forEach((c, i) => { c.style.width = saved[i]; });
+    grid.style.width = savedTable;
+    return measured;
+}
+
+// The widths the columns render at right now (before switching to fixed).
+function renderedWidths() {
+    const out = Object.create(null);
+    for (const th of document.querySelectorAll("#thead th")) {
+        out[th.dataset.key] = clampWidth(Math.ceil(th.getBoundingClientRect().width));
+    }
+    return out;
+}
+
+// applyWidths lays the table out from `widths`. A visible column with no
+// width yet (shown after the widths were set) gets its content width.
+function applyWidths() {
+    const cols = Array.from(document.querySelectorAll("#colgroup col"));
+    if (!hasCustomWidths()) {
+        grid.classList.remove("fixed-widths");
+        grid.style.width = "";
+        cols.forEach(c => { c.style.width = ""; });
+        updateFitPage();
+        return;
+    }
+    const missing = cols.filter(c => !widths[c.dataset.key]);
+    if (missing.length && monitors.length) {
+        const measured = measureContentWidths();
+        missing.forEach(c => { widths[c.dataset.key] = measured[c.dataset.key]; });
+        store(WIDTHS_KEY, widths);
+    }
+    let total = 0;
+    for (const c of cols) {
+        const w = widths[c.dataset.key] || MIN_WIDTH;
+        c.style.width = w + "px";
+        total += w;
+        const handle = document.querySelector('#thead th[data-key="' + c.dataset.key + '"] .column-resizer');
+        if (handle) handle.setAttribute("aria-valuenow", w);
+    }
+    grid.style.width = total + "px";
+    grid.classList.add("fixed-widths");
+    // Measuring relays out the whole table; not on every pointer move.
+    if (!drag) updateFitPage();
+}
+
+// freezeWidths switches from automatic to fixed layout without moving
+// anything: every visible column keeps the width it renders at.
+function freezeWidths() {
+    if (hasCustomWidths()) return;
+    Object.assign(widths, renderedWidths());
+}
+
+function setWidth(key, w) {
+    freezeWidths();
+    widths[key] = clampWidth(w);
+    applyWidths();
+}
+
+function resizeHandle(col) {
+    const handle = document.createElement("span");
+    handle.className = "column-resizer";
+    handle.tabIndex = 0;
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-label", "Resize " + col.label + " column");
+    handle.setAttribute("aria-valuemin", MIN_WIDTH);
+    handle.setAttribute("aria-valuemax", MAX_WIDTH);
+    handle.title = "Drag to resize; double-click to fit to contents";
+    // The header sorts on click; nothing on the handle may reach it.
+    handle.addEventListener("click", e => e.stopPropagation());
+    handle.addEventListener("pointerdown", e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        handle.focus({preventScroll: true});
+        handle.setPointerCapture(e.pointerId);
+        freezeWidths();
+        applyWidths();
+        drag = {key: col.key, x: e.clientX, width: widths[col.key], pointerId: e.pointerId, handle};
+        handle.classList.add("resizing");
+        document.documentElement.classList.add("resizing-columns");
+    });
+    handle.addEventListener("dblclick", e => {
+        e.preventDefault();
+        e.stopPropagation();
+        setWidth(col.key, measureContentWidths()[col.key]);
+        store(WIDTHS_KEY, widths);
+        gridStatus("Fitted " + col.label + " to its contents.");
+    });
+    handle.addEventListener("keydown", e => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        e.stopPropagation();
+        freezeWidths();
+        const step = e.shiftKey ? 50 : 10;
+        setWidth(col.key, widths[col.key] + (e.key === "ArrowRight" ? step : -step));
+        store(WIDTHS_KEY, widths);
+    });
+    return handle;
+}
+
+function moveDrag(e) {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    widths[drag.key] = clampWidth(drag.width + e.clientX - drag.x);
+    applyWidths();
+}
+
+function endDrag(e) {
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return;
+    store(WIDTHS_KEY, widths);
+    drag.handle.classList.remove("resizing");
+    document.documentElement.classList.remove("resizing-columns");
+    drag = null;
+    updateFitPage();
+}
+
+document.addEventListener("pointermove", moveDrag);
+document.addEventListener("pointerup", endDrag);
+document.addEventListener("pointercancel", endDrag);
+
+// The room the table has: the wrapper less its side padding, and less the
+// pixel or so collapsed borders add beyond the sum of the columns.
+function pageWidth() {
+    const style = getComputedStyle(wrap);
+    return wrap.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight);
+}
+
+function totalOf(w) {
+    return visibleColumns().reduce((t, col) => t + (w[col.key] || 0), 0);
+}
+
+// Fit to page only makes sense when the fitted contents leave room to grow
+// into, and the visible columns can grow (each up to MAX_WIDTH) to fill it;
+// otherwise the button would lie.
+function updateFitPage(measured) {
+    const button = document.getElementById("fit-page");
+    if (!monitors.length) { button.disabled = true; return; }
+    const page = pageWidth();
+    const roomy = totalOf(measured || measureContentWidths()) < page;
+    const reachable = visibleColumns().length * MAX_WIDTH >= page;
+    button.disabled = !(roomy && reachable);
+    if (!roomy) button.title = "The columns are already wider than the page";
+    else if (!reachable) button.title = "Too few columns are shown to fill the page";
+    else button.title = "Fit columns to their contents, then widen them to fill the page";
+}
+
+function fitColumns() {
+    endDrag();
+    const measured = measureContentWidths();
+    for (const col of visibleColumns()) widths[col.key] = measured[col.key];
+    applyWidths();
+    store(WIDTHS_KEY, widths);
+    gridStatus("Fitted columns to their contents.");
+}
+
+// Fit columns, then share the slack up to the page width among them in
+// proportion to their content, so the table ends flush with the page. A
+// column that reaches MAX_WIDTH drops out and its share goes round again.
+function fitToPage() {
+    endDrag();
+    const measured = measureContentWidths();
+    const keys = visibleColumns().map(col => col.key);
+    const chrome = Math.max(0, Math.ceil(grid.getBoundingClientRect().width -
+        Array.from(document.querySelectorAll("#thead th")).reduce((t, th) => t + th.getBoundingClientRect().width, 0)));
+    let slack = Math.floor(pageWidth()) - chrome - totalOf(measured);
+    if (slack <= 0) { updateFitPage(measured); return; }
+    keys.forEach(key => { widths[key] = measured[key]; });
+    let open = keys.filter(key => widths[key] < MAX_WIDTH);
+    while (slack > 0 && open.length) {
+        const base = open.reduce((t, key) => t + widths[key], 0);
+        let given = 0;
+        open.forEach((key, i) => {
+            const share = i === open.length - 1 ? slack - given : Math.floor(slack * widths[key] / base);
+            const grown = Math.min(MAX_WIDTH, widths[key] + share);
+            given += grown - widths[key];
+            widths[key] = grown;
+        });
+        slack -= given;
+        open = open.filter(key => widths[key] < MAX_WIDTH);
+    }
+    applyWidths();
+    // Trim any rounding the chrome estimate missed off the widest column
+    // rather than leave a sliver of scroll.
+    const over = wrap.scrollWidth - wrap.clientWidth;
+    if (over > 0) {
+        const widest = keys.reduce((best, key) => widths[key] > widths[best] ? key : best, keys[0]);
+        widths[widest] = clampWidth(widths[widest] - over);
+        applyWidths();
+    }
+    store(WIDTHS_KEY, widths);
+    // The button is disabled when the columns cannot fill the page, but say
+    // so rather than claim success if they still fell short.
+    gridStatus(slack > 0
+        ? "Widened the columns to their limit; they do not fill the page."
+        : "Fitted columns to the page.");
+}
+
+function resetWidths() {
+    endDrag();
+    widths = Object.create(null);
+    try { localStorage.removeItem(WIDTHS_KEY); } catch (_) { /* nothing stored */ }
+    applyWidths();
+    gridStatus("Restored automatic column widths.");
+}
+
+document.getElementById("fit-columns").onclick = fitColumns;
+document.getElementById("fit-page").onclick = fitToPage;
+document.getElementById("reset-widths").onclick = resetWidths;
+
+// Re-check Fit to page when the window changes size, once per frame.
+let pageFrame = 0;
+if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+        if (!pageFrame) pageFrame = requestAnimationFrame(() => { pageFrame = 0; updateFitPage(); });
+    }).observe(wrap);
 }
 
 // Fetch data
@@ -533,6 +1006,7 @@ function applyFilter() {
 }
 
 // Init
+buildChooser();
 buildHeader();
 fetchData();
 refreshTimer = setInterval(fetchData, 20000);

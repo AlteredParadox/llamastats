@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"llamastats/internal/prom"
@@ -53,6 +54,89 @@ var overviewQueries = map[string]string{
 	"disk_read":  `sum by (instance) (rate(node_disk_read_bytes_total{job="node"}[2m]))`,
 	"disk_write": `sum by (instance) (rate(node_disk_written_bytes_total{job="node"}[2m]))`,
 	"uptime":     `node_time_seconds{job="node"} - node_boot_time_seconds{job="node"}`,
+}
+
+// weeklyQueries are the 7-day averages. Each averages the 5-minute rate
+// over the steps where the host had data, so a host younger than a week,
+// or one that was down for part of it, is averaged over the time it was
+// up rather than diluted across the full 7 days (as rate(...[7d]) would).
+// They scan a week of samples, so their results are cached far longer
+// than the overview (see weeklyTTL) and refreshed in the background.
+var weeklyQueries = map[string]string{
+	"iowait_7d_pct": weeklyAvg("iowait"),
+	"steal_7d_pct":  weeklyAvg("steal"),
+}
+
+func weeklyAvg(mode string) string {
+	return `avg_over_time((100 * avg by (instance) (rate(node_cpu_seconds_total{job="node",mode="` + mode + `"}[5m])))[7d:5m])`
+}
+
+const (
+	// weeklyTTL is how long the 7-day averages are reused. A week's
+	// average barely moves in a few minutes.
+	weeklyTTL = 5 * time.Minute
+	// weeklyRetry is how soon failed 7-day queries are retried: not on
+	// every rebuild, which would keep a struggling Prometheus busy with
+	// week-long scans.
+	weeklyRetry = time.Minute
+)
+
+// weeklyCache holds the last good 7-day averages by key and instance.
+// It has its own lock: the refresh runs in the background, outside cacheMu.
+type weeklyCache struct {
+	mu     sync.Mutex
+	values map[string]map[string]float64
+	next   time.Time     // when to query again
+	done   chan struct{} // closed when the in-flight refresh ends; nil if none
+}
+
+// startWeekly starts a background refresh of the 7-day averages when they
+// are due and none is running. The overview never waits for one: a slow
+// week-long query must not hold up the live columns (or every viewer
+// queued on cacheMu behind them).
+func (s *Server) startWeekly() {
+	s.weekly.mu.Lock()
+	defer s.weekly.mu.Unlock()
+	if s.weekly.done != nil || s.now().Before(s.weekly.next) {
+		return
+	}
+	done := make(chan struct{})
+	s.weekly.done = done
+	go func() {
+		defer close(done)
+		s.refreshWeekly()
+	}()
+}
+
+// refreshWeekly runs the 7-day queries. A failed query keeps that key's
+// last good values (or none, so the column shows "-") and is retried after
+// weeklyRetry rather than weeklyTTL.
+func (s *Server) refreshWeekly() {
+	raw, failed := s.prom.InstantAll(context.Background(), weeklyQueries)
+	s.weekly.mu.Lock()
+	defer s.weekly.mu.Unlock()
+	values := make(map[string]map[string]float64, len(weeklyQueries))
+	for k := range weeklyQueries {
+		if failed[k] != nil {
+			values[k] = s.weekly.values[k]
+			continue
+		}
+		values[k] = byInstance(raw[k])
+	}
+	s.weekly.values = values
+	s.weekly.next = s.now().Add(weeklyTTL)
+	if len(failed) > 0 {
+		s.weekly.next = s.now().Add(weeklyRetry)
+	}
+	s.weekly.done = nil
+}
+
+// weeklyValues returns the cached 7-day averages. The map is replaced, never
+// changed in place, so the caller may read it without the lock.
+func (s *Server) weeklyValues() map[string]map[string]float64 {
+	s.weekly.mu.Lock()
+	defer s.weekly.mu.Unlock()
+	return s.weekly.values
 }
 
 // upTimestampQuery yields each target's latest scrape time. An instant
@@ -126,6 +210,10 @@ type onlineMonitor struct {
 	DiskRead   float64 `json:"disk_read"`
 	DiskWrite  float64 `json:"disk_write"`
 	LastScrape float64 `json:"last_scrape"`
+	// The 7-day averages are null when unknown: the query failed, or the
+	// host has no rate yet.
+	IOWait7dPct *float64 `json:"iowait_7d_pct"`
+	Steal7dPct  *float64 `json:"steal_7d_pct"`
 	// Conflict: another host reports the same nodename (see sharedNames).
 	Conflict bool `json:"conflict,omitempty"`
 }
@@ -156,6 +244,7 @@ type fleet struct {
 	dmi      map[string]string
 	cpuModel map[string]string
 	num      map[string]map[string]float64
+	weekly   map[string]map[string]float64
 }
 
 func parseUname(samples []prom.Sample) map[string]unameInfo {
@@ -269,27 +358,39 @@ func (f *fleet) online(inst, id string, conflict bool) onlineMonitor {
 	info := f.unameOf(inst)
 	return onlineMonitor{
 		ID: id, Online: true, Conflict: conflict, // Name is set by the caller
-		Provider:   f.provider[inst],
-		Kernel:     info.kernel,
-		CPUModel:   f.cpuModel[inst],
-		VMVendor:   f.dmi[inst],
-		Cores:      int(v("cpu_count")),
-		Uptime:     v("uptime"),
-		CPUPct:     round(v("cpu_pct"), 1),
-		IOWaitPct:  round(v("iowait_pct"), 1),
-		StealPct:   round(v("steal_pct"), 1),
-		RAMTotal:   v("ram_total"),
-		RAMPct:     round(v("ram_pct"), 1),
-		SwapTotal:  v("swap_total"),
-		SwapPct:    round(v("swap_pct"), 1),
-		DiskTotal:  v("disk_total"),
-		DiskPct:    round(v("disk_pct"), 1),
-		NetRx:      v("net_rx"),
-		NetTx:      v("net_tx"),
-		DiskRead:   v("disk_read"),
-		DiskWrite:  v("disk_write"),
-		LastScrape: f.scrapeTS[inst],
+		Provider:    f.provider[inst],
+		Kernel:      info.kernel,
+		CPUModel:    f.cpuModel[inst],
+		VMVendor:    f.dmi[inst],
+		Cores:       int(v("cpu_count")),
+		Uptime:      v("uptime"),
+		CPUPct:      round(v("cpu_pct"), 1),
+		IOWaitPct:   round(v("iowait_pct"), 1),
+		StealPct:    round(v("steal_pct"), 1),
+		RAMTotal:    v("ram_total"),
+		RAMPct:      round(v("ram_pct"), 1),
+		SwapTotal:   v("swap_total"),
+		SwapPct:     round(v("swap_pct"), 1),
+		DiskTotal:   v("disk_total"),
+		DiskPct:     round(v("disk_pct"), 1),
+		NetRx:       v("net_rx"),
+		NetTx:       v("net_tx"),
+		DiskRead:    v("disk_read"),
+		DiskWrite:   v("disk_write"),
+		LastScrape:  f.scrapeTS[inst],
+		IOWait7dPct: f.weeklyPct("iowait_7d_pct", inst),
+		Steal7dPct:  f.weeklyPct("steal_7d_pct", inst),
 	}
+}
+
+// weeklyPct is one host's 7-day average, rounded, or nil when unknown.
+func (f *fleet) weeklyPct(key, inst string) *float64 {
+	v, ok := f.weekly[key][inst]
+	if !ok || !finite(v) {
+		return nil
+	}
+	v = round(v, 1)
+	return &v
 }
 
 // unameOf returns an instance's uname info; see displayNames for the name
@@ -306,11 +407,15 @@ func (f *fleet) unameOf(inst string) unameInfo {
 // indistinguishable from an outage. Other failed queries just leave their
 // columns at zero, as before.
 func (s *Server) buildOverview(ctx context.Context) (overviewResponse, error) {
+	// A due 7-day refresh runs alongside the instant queries. Its values are
+	// used if it has finished by the time they have, else the cached ones.
+	s.startWeekly()
 	raw, failed := s.prom.InstantAll(ctx, overviewQueries)
 	if failed["up"] != nil {
 		return overviewResponse{}, errPrometheusUnavailable
 	}
 	f := parseFleet(raw)
+	f.weekly = s.weeklyValues()
 	s.recoverOffline(ctx, f)
 
 	instances := make([]string, 0, len(f.up))
