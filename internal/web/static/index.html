@@ -882,15 +882,18 @@ function totalOf(w) {
 }
 
 // Fit to page only makes sense when the fitted contents leave room to grow
-// into; otherwise the table would still scroll and the button would lie.
+// into, and the visible columns can grow (each up to MAX_WIDTH) to fill it;
+// otherwise the button would lie.
 function updateFitPage(measured) {
     const button = document.getElementById("fit-page");
     if (!monitors.length) { button.disabled = true; return; }
-    const fits = totalOf(measured || measureContentWidths()) < pageWidth();
-    button.disabled = !fits;
-    button.title = fits
-        ? "Fit columns to their contents, then widen them to fill the page"
-        : "The columns are already wider than the page";
+    const page = pageWidth();
+    const roomy = totalOf(measured || measureContentWidths()) < page;
+    const reachable = visibleColumns().length * MAX_WIDTH >= page;
+    button.disabled = !(roomy && reachable);
+    if (!roomy) button.title = "The columns are already wider than the page";
+    else if (!reachable) button.title = "Too few columns are shown to fill the page";
+    else button.title = "Fit columns to their contents, then widen them to fill the page";
 }
 
 function fitColumns() {
@@ -937,7 +940,11 @@ function fitToPage() {
         applyWidths();
     }
     store(WIDTHS_KEY, widths);
-    gridStatus("Fitted columns to the page.");
+    // The button is disabled when the columns cannot fill the page, but say
+    // so rather than claim success if they still fell short.
+    gridStatus(slack > 0
+        ? "Widened the columns to their limit; they do not fill the page."
+        : "Fitted columns to the page.");
 }
 
 function resetWidths() {

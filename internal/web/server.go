@@ -108,7 +108,7 @@ type Server struct {
 	// lastGood is the most recent successful overview and when it was built.
 	lastGood   *overviewResponse
 	lastGoodAt time.Time
-	// weekly caches the 7-day averages; guarded by cacheMu.
+	// weekly caches the 7-day averages, refreshed in the background.
 	weekly weeklyCache
 }
 
