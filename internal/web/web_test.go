@@ -142,6 +142,10 @@ func (f *fakeProm) answer(path, q string) any {
 	}
 
 	switch {
+	case q == weeklyAvg("iowait"):
+		return vector(sample{lbl("alpha:9100"), "4.44"}, sample{lbl("delta.example:9100"), "0.5"})
+	case q == weeklyAvg("steal"): // delta has no steal rate yet
+		return vector(sample{lbl("alpha:9100"), "1.26"})
 	case pre("last_over_time(node_uname_info") && has("bravo"):
 		return vector(sample{lbl("bravo:9100", "nodename", "bravo", "release", "6.1"), "1"})
 	case pre("last_over_time(up") && has("bravo"):
@@ -317,6 +321,85 @@ func TestOverview(t *testing.T) {
 		if _, ok := byID[idOf(inst)]["conflict"]; ok {
 			t.Errorf("%s flagged as a conflict", inst)
 		}
+	}
+}
+
+// weeklyRow returns one host's 7-day averages from a fresh overview.
+func weeklyRow(t *testing.T, s *Server, inst string) (iowait, steal any) {
+	t.Helper()
+	for _, mon := range decode(t, get(t, s.Handler(), "/api/overview"))["monitors"].([]any) {
+		if mm := mon.(map[string]any); mm["id"] == idOf(inst) {
+			return mm["iowait_7d_pct"], mm["steal_7d_pct"]
+		}
+	}
+	t.Fatalf("%s missing from overview", inst)
+	return nil, nil
+}
+
+func (f *fakeProm) count(q string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, seen := range f.queries {
+		if seen == q {
+			n++
+		}
+	}
+	return n
+}
+
+func TestOverviewWeekly(t *testing.T) {
+	s, f, c := newTestServer(t)
+	if io, st := weeklyRow(t, s, "alpha:9100"); io != 4.4 || st != 1.3 {
+		t.Errorf("alpha 7d = %v/%v, want 4.4/1.3", io, st)
+	}
+	// No steal series for delta: unknown, not a misleading 0%.
+	if io, st := weeklyRow(t, s, "delta.example:9100"); io != 0.5 || st != nil {
+		t.Errorf("delta 7d = %v/%v, want 0.5/null", io, st)
+	}
+	if f.count(weeklyAvg("iowait")) != 1 {
+		t.Fatalf("7d query ran %d times, want 1", f.count(weeklyAvg("iowait")))
+	}
+
+	// Overview rebuilds reuse the 7-day values until weeklyTTL.
+	c.add(16 * time.Second)
+	weeklyRow(t, s, "alpha:9100")
+	if n := f.count(weeklyAvg("iowait")); n != 1 {
+		t.Errorf("7d query re-ran within its TTL: %d runs", n)
+	}
+	c.add(weeklyTTL)
+	weeklyRow(t, s, "alpha:9100")
+	if n := f.count(weeklyAvg("iowait")); n != 2 {
+		t.Errorf("7d query not refreshed after its TTL: %d runs", n)
+	}
+
+	// A failed refresh keeps the last good values.
+	f.failQuery(weeklyAvg("iowait"), true)
+	c.add(weeklyTTL)
+	if io, _ := weeklyRow(t, s, "alpha:9100"); io != 4.4 {
+		t.Errorf("alpha iowait 7d after failed refresh = %v, want last good 4.4", io)
+	}
+}
+
+// A 7-day query that fails with nothing cached shows null, and is retried
+// after weeklyRetry rather than on every overview rebuild.
+func TestOverviewWeeklyFailure(t *testing.T) {
+	s, f, c := newTestServer(t)
+	f.failQuery(weeklyAvg("steal"), true)
+	if io, st := weeklyRow(t, s, "alpha:9100"); io != 4.4 || st != nil {
+		t.Fatalf("alpha 7d = %v/%v, want 4.4/null", io, st)
+	}
+	f.failQuery(weeklyAvg("steal"), false)
+	c.add(16 * time.Second)
+	if _, st := weeklyRow(t, s, "alpha:9100"); st != nil {
+		t.Errorf("steal 7d retried before weeklyRetry: %v", st)
+	}
+	if n := f.count(weeklyAvg("iowait")); n != 1 {
+		t.Errorf("7d queries re-ran before weeklyRetry: %d runs", n)
+	}
+	c.add(weeklyRetry)
+	if _, st := weeklyRow(t, s, "alpha:9100"); st != 1.3 {
+		t.Errorf("steal 7d after retry = %v, want 1.3", st)
 	}
 }
 
