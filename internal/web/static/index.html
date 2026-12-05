@@ -260,7 +260,7 @@ footer.legal a { color: inherit; }
         Updated: <span id="updated">-</span> &nbsp;|&nbsp;
         <span id="counts"></span>
     </span>
-    <input type="text" id="filter" placeholder="Filter nodes..." aria-label="Filter nodes" oninput="applyFilter()">
+    <input type="text" id="filter" placeholder="Filter nodes..." aria-label="Filter nodes" maxlength="200" oninput="applyFilter()">
     <div class="grid-tools">
         <details class="col-chooser" id="col-chooser">
             <summary id="col-chooser-label">Columns</summary>
@@ -362,10 +362,37 @@ function hasCustomWidths() {
     return Object.keys(widths).length > 0;
 }
 
+// The sort and the filter text are remembered too. A saved sort on a column
+// that no longer exists, or is hidden, falls back to Name.
+const SORT_KEY = "llamastats.overview.sort";
+const FILTER_KEY = "llamastats.overview.filter";
+const MAX_FILTER = 200;
+
+function loadSort() {
+    try {
+        const stored = JSON.parse(localStorage.getItem(SORT_KEY) || "null");
+        if (stored && COLUMN_KEYS.has(stored.col) && !hidden.has(stored.col) && typeof stored.asc === "boolean") {
+            return stored;
+        }
+    } catch (_) { /* Default sort, then. */ }
+    return {col: "name", asc: true};
+}
+
+function loadFilter() {
+    try {
+        const stored = JSON.parse(localStorage.getItem(FILTER_KEY) || '""');
+        if (typeof stored === "string") return stored.slice(0, MAX_FILTER);
+    } catch (_) { /* No filter, then. */ }
+    return "";
+}
+
+function saveSort() {
+    store(SORT_KEY, {col: sortCol, asc: sortAsc});
+}
+
 let monitors = [];
-let sortCol = "name";
-let sortAsc = true;
-let filterText = "";
+let {col: sortCol, asc: sortAsc} = loadSort();
+let filterText = loadFilter();
 let refreshTimer = null;
 
 // Formatting helpers
@@ -460,6 +487,7 @@ function buildHeader() {
         th.onclick = () => {
             if (sortCol === col.key) sortAsc = !sortAsc;
             else { sortCol = col.key; sortAsc = true; }
+            saveSort();
             renderTable();
         };
         const arrow = document.createElement("span");
@@ -660,7 +688,7 @@ function updateChooserLabel() {
 function setHidden(next) {
     hidden = next;
     store(HIDDEN_KEY, [...hidden]);
-    if (hidden.has(sortCol)) { sortCol = "name"; sortAsc = true; }
+    if (hidden.has(sortCol)) { sortCol = "name"; sortAsc = true; saveSort(); }
     buildHeader();
     renderTable();
 }
@@ -1001,11 +1029,16 @@ function refresh() {
 }
 
 function applyFilter() {
-    filterText = document.getElementById("filter").value;
+    filterText = document.getElementById("filter").value.slice(0, MAX_FILTER);
+    if (filterText) store(FILTER_KEY, filterText);
+    else {
+        try { localStorage.removeItem(FILTER_KEY); } catch (_) { /* nothing stored */ }
+    }
     renderTable();
 }
 
 // Init
+document.getElementById("filter").value = filterText;
 buildChooser();
 buildHeader();
 fetchData();

@@ -11,7 +11,8 @@ standard library only, single static binary with the web UI embedded.
   uptime and more
 - **Choose and size columns**: hide or show columns, drag header edges (or
   use the arrow keys on them) to resize, Fit columns to their contents, Fit
-  to page to fill the window, or Reset widths. Saved per browser
+  to page to fill the window, or Reset widths. Saved per browser, along
+  with the sort order and the filter text
 - **7-day IOwait and Steal**: each host's average over the time it was up in
   the last week, so new hosts and downtime don't drag it down. Cached for 5
   minutes, since it scans a week of samples
